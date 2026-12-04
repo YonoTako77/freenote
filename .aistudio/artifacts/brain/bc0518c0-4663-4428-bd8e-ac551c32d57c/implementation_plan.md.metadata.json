@@ -1,0 +1,6 @@
+{
+  "summary":  "Undo/Redoのキーボード・ドックボタン長押しによる段階加速連続実行と、履歴保持上限（初期100回・30〜300回設定＋現在履歴数表示）の実装プラン。",
+  "updatedAt":  "2026-12-03T13:40:07.150005348Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

@@ -1,0 +1,87 @@
+name: Deploy ShiroBoard to GitHub Pages
+
+# Only allow pushes to the default main branch or manual owner dispatch.
+# Pull requests (including external forks) are intentionally excluded so
+# untrusted code can never trigger builds or deployments.
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+# Deny all permissions by default; grant least-privilege per job below.
+permissions: {}
+
+# Ensure only one Pages deployment runs at a time without cancelling an active deploy.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build & Verify Static PWA
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository (without persisting credentials)
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Detect GitHub Pages base path
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Bun (for frozen bun.lock installs)
+        if: hashFiles('package-lock.json') == ''
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies strictly from lockfile
+        run: |
+          if [ -f package-lock.json ]; then
+            npm ci
+          elif [ -f bun.lock ] || [ -f bun.lockb ]; then
+            bun install --frozen-lockfile
+          else
+            echo "Lockfile (bun.lock or package-lock.json) is required for safe builds." >&2
+            exit 1
+          fi
+
+      - name: Run TypeScript type check
+        run: npm run lint
+
+      - name: Build production PWA bundle
+        env:
+          VITE_BASE_PATH: ${{ steps.pages.outputs.base_path || '/' }}
+          DISABLE_HMR: "true"
+        run: npm run build
+
+      - name: Upload immutable Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: ./dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Deploy verified artifact
+        id: deployment
+        uses: actions/deploy-pages@v4
