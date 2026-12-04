@@ -111,7 +111,6 @@ import {DataTransferModal} from './components/DataTransferModal';
 import {NoteExportModal} from './components/NoteExportModal';
 import {NotebookLibraryDrawer} from './components/NotebookLibraryDrawer';
 import {OfflineIndicator} from './components/PWAInstallButton';
-import {PageNavBar} from './components/PageNavBar';
 import {PressureCurveModal} from './components/PressureCurveModal';
 import {
   ActiveTransformSession,
@@ -394,16 +393,10 @@ function computeViewportInsets(
   dockPosition: DockPosition,
   isDockCollapsed: boolean
 ): ViewportInsets {
-  const dockSize = isDockCollapsed ? 44 : 76;
-  const navSize = 68;
+  const dockSize = isDockCollapsed ? 52 : 76;
   return {
-    top:
-      dockPosition === 'top'
-        ? dockSize
-        : dockPosition === 'bottom'
-          ? navSize
-          : 20,
-    bottom: dockPosition === 'bottom' ? dockSize : navSize,
+    top: dockPosition === 'top' ? dockSize : 20,
+    bottom: dockPosition === 'bottom' ? dockSize : 20,
     left: dockPosition === 'left' ? dockSize : 20,
     right: dockPosition === 'right' ? dockSize : 20,
   };
@@ -3533,15 +3526,21 @@ export default function App() {
     [updateFocusedPage]
   );
 
-  const handleChangeDockPosition = useCallback((pos: DockPosition) => {
-    dockPositionRef.current = pos;
-    setDockPosition(pos);
-    try {
-      window.localStorage.setItem(DOCK_POS_STORAGE_KEY, pos);
-    } catch {
-      // ignore storage errors
-    }
-  }, []);
+  const handleChangeDockPosition = useCallback(
+    (pos: DockPosition) => {
+      dockPositionRef.current = pos;
+      setDockPosition(pos);
+      try {
+        window.localStorage.setItem(DOCK_POS_STORAGE_KEY, pos);
+      } catch {
+        // ignore storage errors
+      }
+      if (!userHasCustomCameraRef.current) {
+        fitCameraToSlotCount(visibleSlotsRef.current.length);
+      }
+    },
+    [fitCameraToSlotCount]
+  );
 
   // Tool switching with per-tool size & opacity recall
   const handleSelectTool = useCallback(
@@ -5785,38 +5784,7 @@ export default function App() {
         />
       )}
 
-      {/* Floating Page Navigation Bar (Flip, Quick Title/Bookmark, Fit View, Spread Toggle, TOC, Bookshelf) */}
-      {activeNotebook && focusedPage && !isOverlayBlocking && (
-        <PageNavBar
-          dockPosition={dockPosition}
-          notebookTitle={activeNotebook.title}
-          bindingDirection={activeNotebook.bindingDirection}
-          totalPages={pages.length}
-          visibleSlots={visibleSlots}
-          focusedPage={focusedPage}
-          isLandscape={isLandscape}
-          isSpreadMode={isSpreadMode}
-          canGoPrev={pageNavFlags.canGoPrev}
-          willAppendOnNext={pageNavFlags.willAppendOnNext}
-          isDrawing={isActivelyDrawing}
-          onPrevPage={handlePrevPage}
-          onNextPage={handleNextPage}
-          onFitView={handleFitView}
-          onToggleSpreadMode={handleToggleSpreadMode}
-          onOpenToc={() => {
-            setActivePopover(null);
-            setShowTocDrawer(true);
-          }}
-          onOpenBookshelf={() => {
-            setActivePopover(null);
-            setShowNotebookDrawer(true);
-          }}
-          onFocusPage={focusVisiblePage}
-          onUpdatePageMeta={handleUpdatePageMeta}
-        />
-      )}
-
-      {/* Unified Single-Edge Studio Dock */}
+      {/* Unified Single-Edge Studio Dock (Tools + Integrated Page Controls) */}
       {activeNotebook && focusedPage && (
         <UnifiedEdgeDock
           dockPosition={dockPosition}
@@ -5826,6 +5794,13 @@ export default function App() {
           stylusOnlyMode={stylusOnlyMode}
           activePopover={activePopover}
           notebookTitle={activeNotebook.title}
+          bindingDirection={activeNotebook.bindingDirection}
+          totalPages={pages.length}
+          visibleSlots={visibleSlots}
+          isLandscape={isLandscape}
+          isSpreadMode={isSpreadMode}
+          canGoPrev={pageNavFlags.canGoPrev}
+          willAppendOnNext={pageNavFlags.willAppendOnNext}
           pageLabel={focusedPageLabel}
           page={focusedPage}
           activeLayerId={activeLayerId}
@@ -5846,7 +5821,14 @@ export default function App() {
           onChangeDockPosition={handleChangeDockPosition}
           onToggleCollapse={() => {
             setActivePopover(null);
-            setIsDockCollapsed((v) => !v);
+            setIsDockCollapsed((v) => {
+              const next = !v;
+              isDockCollapsedRef.current = next;
+              if (!userHasCustomCameraRef.current) {
+                fitCameraToSlotCount(visibleSlotsRef.current.length);
+              }
+              return next;
+            });
           }}
           onToggleStylusOnly={handleToggleStylusOnly}
           onSetActivePopover={setActivePopover}
@@ -5878,6 +5860,11 @@ export default function App() {
           onRotateStep={handleRotateStep}
           onResetRotation={handleResetRotation}
           onResetView={handleFitView}
+          onPrevPage={handlePrevPage}
+          onNextPage={handleNextPage}
+          onToggleSpreadMode={handleToggleSpreadMode}
+          onFocusPage={focusVisiblePage}
+          onUpdatePageMeta={handleUpdatePageMeta}
           onOpenNotebookDrawer={() => setShowNotebookDrawer(true)}
           onOpenTocDrawer={() => setShowTocDrawer(true)}
           onOpenDataTransfer={() => {
@@ -5974,7 +5961,10 @@ export default function App() {
           aria-live="polite"
           className={`fixed ${
             (dockPosition === 'top' && !isDockCollapsed) ||
-            dockPosition === 'bottom'
+            (dockPosition === 'bottom' &&
+              Boolean(clipboard) &&
+              !transformSession &&
+              !isOverlayBlocking)
               ? 'top-[76px]'
               : 'top-4'
           } left-1/2 -translate-x-1/2 z-50 flex items-center gap-2.5 rounded-xl bg-zinc-900/92 text-white px-3.5 py-2 text-xs font-medium shadow-lg pointer-events-none`}
@@ -6001,7 +5991,10 @@ export default function App() {
           role="status"
           className={`fixed ${
             (dockPosition === 'top' && !isDockCollapsed) ||
-            dockPosition === 'bottom'
+            (dockPosition === 'bottom' &&
+              Boolean(clipboard) &&
+              !transformSession &&
+              !isOverlayBlocking)
               ? 'top-[76px]'
               : 'top-4'
           } left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-24px)] flex items-center gap-2 rounded-xl bg-zinc-900/95 text-white px-3.5 py-2 text-xs font-medium shadow-lg pointer-events-none`}

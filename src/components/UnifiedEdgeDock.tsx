@@ -41,7 +41,9 @@ import {
   X,
 } from 'lucide-react';
 import {
+  BindingDirection,
   BoardGridSettings,
+  BookmarkColor,
   BrushSettings,
   CameraState,
   CreativeToolType,
@@ -56,10 +58,12 @@ import {
   MIN_HISTORY_LIMIT,
   PRESET_SWATCHES,
   PageRecord,
+  PageSlot,
   PenVariant,
   SelectionLayerScope,
   SelectionShape,
   ToolType,
+  getBookmarkColorMeta,
   isLayerEditable,
   resolveBoardGridSettings,
 } from '../types/board';
@@ -71,6 +75,7 @@ import {
 } from '../engine/pencilEngine';
 import {LayerPanel} from './LayerPanel';
 import {PWAInstallButton} from './PWAInstallButton';
+import {PageControlPopover} from './PageControlPopover';
 
 interface UnifiedEdgeDockProps {
   dockPosition: DockPosition;
@@ -80,6 +85,13 @@ interface UnifiedEdgeDockProps {
   stylusOnlyMode: boolean;
   activePopover: DockPopover;
   notebookTitle: string;
+  bindingDirection: BindingDirection;
+  totalPages: number;
+  visibleSlots: PageSlot[];
+  isLandscape: boolean;
+  isSpreadMode: boolean;
+  canGoPrev: boolean;
+  willAppendOnNext: boolean;
   pageLabel: string;
   page: PageRecord;
   activeLayerId: LayerId;
@@ -137,6 +149,14 @@ interface UnifiedEdgeDockProps {
   onRotateStep: (deltaDeg: number) => void;
   onResetRotation: () => void;
   onResetView: () => void;
+  onPrevPage: () => void;
+  onNextPage: () => void;
+  onToggleSpreadMode: () => void;
+  onFocusPage: (pageId: string) => void;
+  onUpdatePageMeta: (
+    pageId: string,
+    patch: {title?: string; bookmarkColor?: BookmarkColor | null}
+  ) => void;
   onOpenNotebookDrawer: () => void;
   onOpenTocDrawer: () => void;
   onOpenDataTransfer: () => void;
@@ -281,6 +301,13 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   stylusOnlyMode,
   activePopover,
   notebookTitle,
+  bindingDirection,
+  totalPages,
+  visibleSlots,
+  isLandscape,
+  isSpreadMode,
+  canGoPrev,
+  willAppendOnNext,
   pageLabel,
   page,
   activeLayerId,
@@ -330,6 +357,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onRotateStep,
   onResetRotation,
   onResetView,
+  onPrevPage,
+  onNextPage,
+  onToggleSpreadMode,
+  onFocusPage,
+  onUpdatePageMeta,
   onOpenNotebookDrawer,
   onOpenTocDrawer,
   onOpenDataTransfer,
@@ -342,6 +374,28 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   const zoomPercent = Math.round(camera.zoom * 100);
   const rawDeg = Math.round(radToDeg(camera.rotation));
   const displayDeg = rawDeg === -0 ? 0 : rawDeg;
+
+  // Page navigation & display helpers
+  const leftIsNext = bindingDirection === 'rtl';
+  const handleLeftPageFlip = leftIsNext ? onNextPage : onPrevPage;
+  const handleRightPageFlip = leftIsNext ? onPrevPage : onNextPage;
+  const leftFlipDisabled = leftIsNext ? false : !canGoPrev;
+  const rightFlipDisabled = leftIsNext ? !canGoPrev : false;
+  const leftFlipAppends = leftIsNext && willAppendOnNext;
+  const rightFlipAppends = !leftIsNext && willAppendOnNext;
+
+  const sortedSlotNumbers = visibleSlots
+    .map((s) => s.pageIndex + 1)
+    .sort((a, b) => a - b);
+  const pageRangeText =
+    sortedSlotNumbers.length === 2
+      ? `P.${sortedSlotNumbers[0]}–${sortedSlotNumbers[1]}`
+      : `P.${sortedSlotNumbers[0] ?? 1}`;
+  const compactPageText =
+    sortedSlotNumbers.length === 2
+      ? `${sortedSlotNumbers[0]}–${sortedSlotNumbers[1]}`
+      : `P${sortedSlotNumbers[0] ?? 1}`;
+  const focusedBookmark = getBookmarkColorMeta(page.bookmarkColor);
 
   const currentCreativeId: CreativeToolType = isCreativeTool(activeTool)
     ? activeTool
@@ -419,7 +473,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
         <button
           type="button"
           onClick={onToggleCollapse}
-          title="ツールバーを展開 (Tab)"
+          title={`ツールバーを展開（${pageRangeText} / ${totalPages} · Tab）`}
           aria-label="ツールバーを展開"
           className="min-w-[44px] min-h-[44px] px-2.5 flex items-center justify-center gap-1.5 rounded-2xl bg-white/92 backdrop-blur-md border border-zinc-200/90 shadow-lg shadow-zinc-900/8 text-zinc-700 hover:text-zinc-900 hover:bg-white transition-colors"
         >
@@ -433,6 +487,16 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               aria-hidden="true"
             />
           )}
+          <span className="w-px h-3.5 bg-zinc-200 shrink-0" />
+          {focusedBookmark && (
+            <span
+              className="w-2 h-2 rounded-full shrink-0"
+              style={{backgroundColor: focusedBookmark.hex}}
+            />
+          )}
+          <span className="font-mono tabular-nums text-[11px] font-semibold text-zinc-700 whitespace-nowrap">
+            {pageRangeText}
+          </span>
           <ExpandIcon className="w-4 h-4 shrink-0" />
         </button>
       </div>
@@ -482,6 +546,31 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
           onPointerDown={(e) => e.stopPropagation()}
           className={`fixed z-30 ${popoverAnchorClass[dockPosition]}`}
         >
+          {/* 0) Page Flip / Title / Bookmark / TOC / Bookshelf / Fit / Spread */}
+          {activePopover === 'page' && (
+            <PageControlPopover
+              notebookTitle={notebookTitle}
+              bindingDirection={bindingDirection}
+              totalPages={totalPages}
+              visibleSlots={visibleSlots}
+              focusedPage={page}
+              isLandscape={isLandscape}
+              isSpreadMode={isSpreadMode}
+              canGoPrev={canGoPrev}
+              willAppendOnNext={willAppendOnNext}
+              tocShortcutHint={shortcutHints.toggleToc}
+              onPrevPage={onPrevPage}
+              onNextPage={onNextPage}
+              onFitView={onResetView}
+              onToggleSpreadMode={onToggleSpreadMode}
+              onOpenToc={onOpenTocDrawer}
+              onOpenBookshelf={onOpenNotebookDrawer}
+              onFocusPage={onFocusPage}
+              onUpdatePageMeta={onUpdatePageMeta}
+              onClose={() => onSetActivePopover(null)}
+            />
+          )}
+
           {/* 1) Unified Brush / Color / Fill / Eraser / Eyedropper Settings */}
           {activePopover === 'tool' && activeTool !== 'hand' && (
             <div className="w-[min(316px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900">
@@ -1753,7 +1842,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
           className={`flex ${
             isVertical
               ? 'flex-col py-1.5 px-1.5 gap-1'
-              : 'flex-row px-1 sm:px-1.5 py-1 sm:py-1.5 gap-0.5 sm:gap-1'
+              : 'flex-row px-1 sm:px-1.5 py-1 sm:py-1.5 gap-[1px] sm:gap-1'
           } items-center rounded-2xl bg-white/95 backdrop-blur-md border border-zinc-200/90 shadow-lg shadow-zinc-900/8`}
         >
           {/* 1. One-tap Collapse (Zen Mode) */}
@@ -1766,12 +1855,143 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[38px] h-[34px]'
                 : isTouchDevice
-                  ? 'w-[28px] h-[40px] sm:w-[38px] sm:h-[40px]'
-                  : 'w-[32px] h-[38px] sm:w-[38px] sm:h-[40px]'
+                  ? 'w-[24px] h-[40px] sm:w-[36px] sm:h-[40px]'
+                  : 'w-[30px] h-[38px] sm:w-[36px] sm:h-[40px]'
             } flex items-center justify-center rounded-xl text-zinc-500 hover:text-zinc-900 hover:bg-zinc-100 transition-colors shrink-0`}
           >
             <CollapseIcon className="w-4 h-4" />
           </button>
+
+          <div className={dividerClass} />
+
+          {/* 1b. Integrated Page Navigation & Quick Page Popover Trigger */}
+          {isVertical ? (
+            <button
+              type="button"
+              onClick={() => togglePopover('page')}
+              title={`ページ操作・見出し・付箋（${pageRangeText} / ${totalPages}${page.title ? ` · ${page.title}` : ''}）`}
+              aria-label={`ページ操作を開く（現在 ${pageRangeText}）`}
+              aria-expanded={activePopover === 'page'}
+              className={`w-[42px] py-1 min-h-[38px] flex flex-col items-center justify-center gap-0.5 rounded-xl transition-colors shrink-0 ${
+                activePopover === 'page'
+                  ? 'bg-zinc-900 text-white shadow-xs'
+                  : 'bg-zinc-100/90 text-zinc-800 hover:bg-zinc-200/70'
+              }`}
+            >
+              {focusedBookmark ? (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0"
+                  style={{backgroundColor: focusedBookmark.hex}}
+                />
+              ) : (
+                <BookOpen className="w-3.5 h-3.5 shrink-0 opacity-80" />
+              )}
+              <span className="font-mono tabular-nums text-[10px] font-semibold leading-none whitespace-nowrap">
+                {compactPageText}
+              </span>
+            </button>
+          ) : (
+            <>
+              {/* Compact single-button Page trigger on narrow screens (< md) */}
+              <button
+                type="button"
+                onClick={() => togglePopover('page')}
+                title={`ページ操作・見出し・付箋（${pageRangeText} / ${totalPages}${page.title ? ` · ${page.title}` : ''}）`}
+                aria-label={`ページ操作を開く（現在 ${pageRangeText}）`}
+                aria-expanded={activePopover === 'page'}
+                className={`md:hidden h-[40px] min-w-[34px] px-1 sm:px-2 sm:min-w-[44px] flex items-center justify-center gap-1 rounded-xl transition-colors whitespace-nowrap shrink-0 ${
+                  activePopover === 'page'
+                    ? 'bg-zinc-900 text-white shadow-xs'
+                    : 'bg-zinc-100/90 text-zinc-900 hover:bg-zinc-200/70'
+                }`}
+              >
+                {focusedBookmark && (
+                  <span
+                    className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full shrink-0"
+                    style={{backgroundColor: focusedBookmark.hex}}
+                  />
+                )}
+                <span className="sm:hidden font-mono tabular-nums text-[11px] font-semibold leading-none">
+                  {compactPageText}
+                </span>
+                <span className="hidden sm:inline font-mono tabular-nums text-xs font-semibold leading-none">
+                  {pageRangeText}
+                </span>
+              </button>
+
+              {/* Inline 3-part Page Cluster on tablet/desktop horizontal (md:+) */}
+              <div
+                className="hidden md:flex items-center gap-0.5 bg-zinc-100/90 p-0.5 rounded-xl shrink-0"
+                aria-label="ページめくり・ページ設定"
+              >
+                <button
+                  type="button"
+                  onClick={handleLeftPageFlip}
+                  disabled={leftFlipDisabled}
+                  title={
+                    leftIsNext
+                      ? leftFlipAppends
+                        ? '新しいページを追加して次へ'
+                        : '次のページへ'
+                      : '前のページへ'
+                  }
+                  aria-label={leftIsNext ? '次のページへ' : '前のページへ'}
+                  className="relative w-[26px] h-[34px] flex items-center justify-center rounded-lg text-zinc-700 hover:bg-white disabled:opacity-30 disabled:pointer-events-none transition-colors"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  {leftFlipAppends && (
+                    <Plus className="w-2.5 h-2.5 absolute top-1 left-1 text-zinc-500" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => togglePopover('page')}
+                  title={`ページ操作・見出し・付箋（${notebookTitle} · ${pageRangeText} / ${totalPages}${page.title ? ` · ${page.title}` : ''}）`}
+                  aria-label={`ページ設定を開く（現在 ${pageRangeText} / ${totalPages}）`}
+                  aria-expanded={activePopover === 'page'}
+                  className={`h-[34px] px-2 flex items-center justify-center gap-1.5 rounded-lg transition-colors whitespace-nowrap ${
+                    activePopover === 'page'
+                      ? 'bg-zinc-900 text-white shadow-xs'
+                      : 'bg-white text-zinc-900 shadow-xs hover:bg-zinc-50'
+                  }`}
+                >
+                  {focusedBookmark && (
+                    <span
+                      className="w-2 h-2 rounded-full shrink-0"
+                      style={{backgroundColor: focusedBookmark.hex}}
+                    />
+                  )}
+                  <span className="font-mono tabular-nums text-xs font-semibold tracking-tight">
+                    {pageRangeText}
+                    <span className="text-zinc-400 font-normal">
+                      /{totalPages}
+                    </span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleRightPageFlip}
+                  disabled={rightFlipDisabled}
+                  title={
+                    leftIsNext
+                      ? '前のページへ'
+                      : rightFlipAppends
+                        ? '新しいページを追加して次へ'
+                        : '次のページへ'
+                  }
+                  aria-label={leftIsNext ? '前のページへ' : '次のページへ'}
+                  className="relative w-[26px] h-[34px] flex items-center justify-center rounded-lg text-zinc-700 hover:bg-white disabled:opacity-30 disabled:pointer-events-none transition-colors"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                  {rightFlipAppends && (
+                    <Plus className="w-2.5 h-2.5 absolute top-1 right-1 text-zinc-500" />
+                  )}
+                </button>
+              </div>
+            </>
+          )}
 
           <div className={dividerClass} />
 
@@ -1792,8 +2012,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[42px] h-[44px]'
                 : isTouchDevice
-                  ? 'w-[38px] h-[40px] sm:w-[44px] sm:h-[42px]'
-                  : 'w-[40px] h-[40px] sm:w-[44px] sm:h-[42px]'
+                  ? 'w-[34px] h-[40px] sm:w-[44px] sm:h-[42px]'
+                  : 'w-[38px] h-[40px] sm:w-[44px] sm:h-[42px]'
             } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
               creativeIsActive
                 ? 'bg-zinc-900 text-white shadow-xs'
@@ -1828,8 +2048,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[42px] h-[40px]'
                 : isTouchDevice
-                  ? 'w-[31px] h-[40px] sm:w-[42px] sm:h-[42px]'
-                  : 'w-[35px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  ? 'w-[27px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  : 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
             } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
               isEyedropper
                 ? 'bg-zinc-900 text-white shadow-xs'
@@ -1863,8 +2083,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[42px] h-[40px]'
                 : isTouchDevice
-                  ? 'w-[31px] h-[40px] sm:w-[42px] sm:h-[42px]'
-                  : 'w-[35px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  ? 'w-[27px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  : 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
             } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
               isEraser
                 ? 'bg-zinc-900 text-white shadow-xs'
@@ -1892,8 +2112,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[42px] h-[40px]'
                 : isTouchDevice
-                  ? 'w-[30px] h-[40px] sm:w-[42px] sm:h-[42px]'
-                  : 'w-[34px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  ? 'w-[27px] h-[40px] sm:w-[42px] sm:h-[42px]'
+                  : 'w-[32px] h-[40px] sm:w-[42px] sm:h-[42px]'
             } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
               activeTool === 'hand'
                 ? 'bg-zinc-900 text-white shadow-xs'
@@ -1928,7 +2148,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               className={`${
                 isVertical
                   ? 'w-[42px] h-[40px]'
-                  : 'w-[33px] h-[40px] sm:w-[44px] sm:h-[42px]'
+                  : 'w-[28px] h-[40px] sm:w-[44px] sm:h-[42px]'
               } flex flex-col items-center justify-center rounded-xl transition-colors shrink-0 ${
                 stylusOnlyMode
                   ? 'bg-blue-600 text-white shadow-xs hover:bg-blue-700'
@@ -2068,14 +2288,14 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${page.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
                     aria-label="レイヤー一覧を開く"
                     aria-expanded={activePopover === 'layers'}
-                    className={`sm:hidden h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border transition-colors whitespace-nowrap shrink-0 ${
+                    className={`sm:hidden h-[38px] px-1.5 flex items-center justify-center gap-0.5 rounded-xl border transition-colors whitespace-nowrap shrink-0 ${
                       activePopover === 'layers'
                         ? 'bg-zinc-900 text-white border-zinc-900'
                         : 'bg-zinc-100/90 text-zinc-900 border-transparent hover:bg-zinc-200/70'
                     }`}
                   >
-                    <Layers className="w-3.5 h-3.5 shrink-0" />
-                    <span className="text-[11px] font-mono tabular-nums font-semibold">
+                    <Layers className="w-3 h-3 shrink-0" />
+                    <span className="text-[10px] font-mono tabular-nums font-semibold">
                       L{activeLayerObj?.index ?? 1}/{page.layers.length}
                     </span>
                   </button>
@@ -2138,7 +2358,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     aria-expanded={activePopover === 'layers'}
                     className={`sm:hidden grid ${
                       page.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
-                    } gap-0.5 p-1 rounded-xl border transition-colors ${
+                    } gap-0.5 p-0.5 rounded-xl border transition-colors ${
                       activePopover === 'layers'
                         ? 'bg-zinc-900 border-zinc-900'
                         : 'bg-zinc-100/90 border-transparent hover:bg-zinc-200/70'
@@ -2151,8 +2371,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                           key={layer.id}
                           className={`${
                             page.layers.length === 1
-                              ? 'w-[28px] h-[28px] text-[11px]'
-                              : 'w-[16px] h-[16px] text-[9px]'
+                              ? 'w-[26px] h-[26px] text-[11px]'
+                              : 'w-[14px] h-[14px] text-[9px]'
                           } flex items-center justify-center rounded-[4px] font-mono tabular-nums font-semibold ${
                             selected
                               ? activePopover === 'layers'
@@ -2256,8 +2476,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[38px] h-[36px]'
                 : isTouchDevice
-                  ? 'w-[30px] h-[40px] sm:w-[38px] sm:h-[40px]'
-                  : 'w-[33px] h-[38px] sm:w-[38px] sm:h-[40px]'
+                  ? 'w-[27px] h-[40px] sm:w-[38px] sm:h-[40px]'
+                  : 'w-[31px] h-[38px] sm:w-[38px] sm:h-[40px]'
             } flex items-center justify-center rounded-xl text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/80 disabled:opacity-30 transition-colors shrink-0 select-none touch-none`}
           >
             <Undo2 className="w-4 h-4" />
@@ -2296,8 +2516,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[38px] h-[36px]'
                 : isTouchDevice
-                  ? 'w-[30px] h-[40px] sm:w-[38px] sm:h-[40px]'
-                  : 'w-[33px] h-[38px] sm:w-[38px] sm:h-[40px]'
+                  ? 'w-[27px] h-[40px] sm:w-[38px] sm:h-[40px]'
+                  : 'w-[31px] h-[38px] sm:w-[38px] sm:h-[40px]'
             } flex items-center justify-center rounded-xl text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/80 disabled:opacity-30 transition-colors shrink-0 select-none touch-none`}
           >
             <Redo2 className="w-4 h-4" />
@@ -2316,8 +2536,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               isVertical
                 ? 'w-[42px] h-[38px]'
                 : isTouchDevice
-                  ? 'w-[31px] h-[40px] sm:w-[40px] sm:h-[40px]'
-                  : 'w-[36px] h-[40px] sm:w-[40px] sm:h-[40px]'
+                  ? 'w-[27px] h-[40px] sm:w-[40px] sm:h-[40px]'
+                  : 'w-[32px] h-[40px] sm:w-[40px] sm:h-[40px]'
             } flex items-center justify-center rounded-xl transition-colors shrink-0 ${
               activePopover === 'more'
                 ? 'bg-zinc-900 text-white'

@@ -265,7 +265,7 @@ export type CreativeToolType =
   | 'fill'
   | 'select';
 export type DockPosition = 'top' | 'bottom' | 'left' | 'right';
-export type DockPopover = 'tool' | 'layers' | 'more' | null;
+export type DockPopover = 'tool' | 'layers' | 'more' | 'page' | null;
 
 export const FIXED_LAYER_IDS: readonly LayerId[] = [
   'layer-1',
