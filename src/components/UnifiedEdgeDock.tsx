@@ -1,5 +1,6 @@
 import React, {useRef} from 'react';
 import {
+  BookOpen,
   Brush,
   Check,
   ChevronDown,
@@ -12,11 +13,11 @@ import {
   Droplets,
   Eraser,
   FileArchive,
-  FolderOpen,
   Hand,
   Keyboard,
   Lasso,
   Layers,
+  ListTree,
   Lock,
   Maximize2,
   Minus,
@@ -41,7 +42,6 @@ import {
 } from 'lucide-react';
 import {
   BoardGridSettings,
-  BoardRecord,
   BrushSettings,
   CameraState,
   CreativeToolType,
@@ -55,6 +55,7 @@ import {
   MAX_HISTORY_LIMIT,
   MIN_HISTORY_LIMIT,
   PRESET_SWATCHES,
+  PageRecord,
   PenVariant,
   SelectionLayerScope,
   SelectionShape,
@@ -78,7 +79,9 @@ interface UnifiedEdgeDockProps {
   isTouchDevice: boolean;
   stylusOnlyMode: boolean;
   activePopover: DockPopover;
-  board: BoardRecord;
+  notebookTitle: string;
+  pageLabel: string;
+  page: PageRecord;
   activeLayerId: LayerId;
   activeTool: ToolType;
   lastCreativeTool: CreativeToolType;
@@ -100,6 +103,7 @@ interface UnifiedEdgeDockProps {
     exportImage: string;
     toggleShortcuts: string;
     toggleLayers: string;
+    toggleToc: string;
   };
   onChangeDockPosition: (pos: DockPosition) => void;
   onToggleCollapse: () => void;
@@ -109,7 +113,7 @@ interface UnifiedEdgeDockProps {
   onUpdateBrushSettings: (partial: Partial<BrushSettings>) => void;
   onChangeSelectionLayerScope: (scope: SelectionLayerScope) => void;
   onToggleSelectionCustomLayer: (id: LayerId) => void;
-  onFillWholeViewport: () => void;
+  onFillWholePage: () => void;
   onSelectLayer: (id: LayerId) => void;
   onAddLayer: () => void;
   onDeleteLayer: (id: LayerId) => void;
@@ -123,7 +127,7 @@ interface UnifiedEdgeDockProps {
   onRequestInsertImage: (id: LayerId) => void;
   onDropImagesOnLayer: (id: LayerId, files: FileList) => void;
   onChangeBackgroundColor: (color: string) => void;
-  onUpdateBoardGrid: (partial: Partial<BoardGridSettings>) => void;
+  onUpdatePageGrid: (partial: Partial<BoardGridSettings>) => void;
   onUndo: () => void;
   onRedo: () => void;
   onStartHistoryRepeat: (direction: 'undo' | 'redo') => void;
@@ -133,7 +137,8 @@ interface UnifiedEdgeDockProps {
   onRotateStep: (deltaDeg: number) => void;
   onResetRotation: () => void;
   onResetView: () => void;
-  onOpenBoardDrawer: () => void;
+  onOpenNotebookDrawer: () => void;
+  onOpenTocDrawer: () => void;
   onOpenDataTransfer: () => void;
   onOpenExportModal: () => void;
   onOpenShortcutModal: () => void;
@@ -224,7 +229,7 @@ const FILL_MODES: Array<{
   {
     id: 'all',
     label: '全体塗り',
-    desc: '現在の表示範囲を一括塗りつぶし',
+    desc: 'フォーカス中ページ全体を一括塗りつぶし',
     icon: Maximize2,
   },
 ];
@@ -275,7 +280,9 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   isTouchDevice,
   stylusOnlyMode,
   activePopover,
-  board,
+  notebookTitle,
+  pageLabel,
+  page,
   activeLayerId,
   activeTool,
   lastCreativeTool,
@@ -299,7 +306,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onUpdateBrushSettings,
   onChangeSelectionLayerScope,
   onToggleSelectionCustomLayer,
-  onFillWholeViewport,
+  onFillWholePage,
   onSelectLayer,
   onAddLayer,
   onDeleteLayer,
@@ -313,7 +320,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onRequestInsertImage,
   onDropImagesOnLayer,
   onChangeBackgroundColor,
-  onUpdateBoardGrid,
+  onUpdatePageGrid,
   onUndo,
   onRedo,
   onStartHistoryRepeat,
@@ -323,7 +330,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
   onRotateStep,
   onResetRotation,
   onResetView,
-  onOpenBoardDrawer,
+  onOpenNotebookDrawer,
+  onOpenTocDrawer,
   onOpenDataTransfer,
   onOpenExportModal,
   onOpenShortcutModal,
@@ -367,16 +375,16 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
     onSetActivePopover(activePopover === target ? null : target);
   };
 
-  const isCompactLayerMode = board.layers.length > 4;
+  const isCompactLayerMode = page.layers.length > 4;
   const activeLayerPos = Math.max(
     0,
-    board.layers.findIndex((l) => l.id === activeLayerId)
+    page.layers.findIndex((l) => l.id === activeLayerId)
   );
-  const activeLayerObj = board.layers[activeLayerPos] ?? board.layers[0];
-  const canStepLayerUp = activeLayerPos < board.layers.length - 1;
+  const activeLayerObj = page.layers[activeLayerPos] ?? page.layers[0];
+  const canStepLayerUp = activeLayerPos < page.layers.length - 1;
   const canStepLayerDown = activeLayerPos > 0;
   const stepActiveLayer = (delta: 1 | -1) => {
-    const next = board.layers[activeLayerPos + delta];
+    const next = page.layers[activeLayerPos + delta];
     if (next) {
       if (activePopover && activePopover !== 'layers') {
         onSetActivePopover(null);
@@ -733,12 +741,12 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                       <button
                         type="button"
                         onClick={() => {
-                          onFillWholeViewport();
+                          onFillWholePage();
                           onSetActivePopover(null);
                         }}
                         className="w-full min-h-[40px] rounded-xl bg-blue-600 text-white text-xs font-semibold hover:bg-blue-700 transition-colors"
                       >
-                        現在の表示範囲を今すぐ塗りつぶす
+                        このページ全体を今すぐ塗りつぶす
                       </button>
                     )}
                   </div>
@@ -793,7 +801,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                         </span>
                         <span className="text-[11px] font-mono tabular-nums text-zinc-500">
                           {resolvedSelectionTargetLayerIds.length > 0
-                            ? `有効 ${resolvedSelectionTargetLayerIds.length} / ${board.layers.length} 層`
+                            ? `有効 ${resolvedSelectionTargetLayerIds.length} / ${page.layers.length} 層`
                             : '編集対象なし'}
                         </span>
                       </div>
@@ -821,7 +829,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
                       {selectionLayerScope === 'custom' && (
                         <div className="space-y-1 max-h-[220px] overflow-y-auto pr-0.5">
-                          {[...board.layers].reverse().map((layer) => {
+                          {[...page.layers].reverse().map((layer) => {
                             const editable = isLayerEditable(layer);
                             const checked =
                               editable &&
@@ -1401,13 +1409,14 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
             </div>
           )}
 
-          {/* 2) Dynamic Layers + Board Background Color & Ruling Lines Panel */}
+          {/* 2) Dynamic Layers + Page Paper Color & Ruling Lines Panel */}
           {activePopover === 'layers' && (
             <LayerPanel
-              layers={board.layers}
+              pageLabel={pageLabel}
+              layers={page.layers}
               activeLayerId={activeLayerId}
-              backgroundColor={board.backgroundColor}
-              grid={resolveBoardGridSettings(board.grid)}
+              backgroundColor={page.backgroundColor}
+              grid={resolveBoardGridSettings(page.grid)}
               onSelectLayer={onSelectLayer}
               onAddLayer={onAddLayer}
               onDeleteLayer={onDeleteLayer}
@@ -1421,21 +1430,21 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
               onRequestInsertImage={onRequestInsertImage}
               onDropImagesOnLayer={onDropImagesOnLayer}
               onChangeBackgroundColor={onChangeBackgroundColor}
-              onUpdateGrid={onUpdateBoardGrid}
+              onUpdateGrid={onUpdatePageGrid}
               onClose={() => onSetActivePopover(null)}
             />
           )}
 
-          {/* 3) Integrated Menu: Camera Zoom/Rotate + Boards + Export + Dock Edge + Shortcuts + PWA */}
+          {/* 3) Integrated Menu: Camera Zoom/Rotate + Notebooks/TOC + Export + Dock Edge + Shortcuts + PWA */}
           {activePopover === 'more' && (
             <div className="w-[min(300px,calc(100vw-24px))] max-h-[calc(100dvh-112px)] overflow-y-auto rounded-2xl bg-white/96 backdrop-blur-md border border-zinc-200/90 shadow-xl shadow-zinc-900/10 p-4 text-zinc-900 space-y-3.5">
               <div className="flex items-center justify-between pb-2 border-b border-zinc-100">
                 <div className="min-w-0">
                   <div className="text-xs font-semibold text-zinc-900 truncate">
-                    {board.title}
+                    {notebookTitle}
                   </div>
                   <div className="text-[11px] font-mono tabular-nums text-zinc-500">
-                    {zoomPercent}% · {displayDeg}°
+                    {pageLabel} · {zoomPercent}% · {displayDeg}°
                   </div>
                 </div>
                 <button
@@ -1467,7 +1476,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     type="button"
                     onClick={onResetView}
                     className="min-h-[36px] flex items-center justify-center rounded-xl border border-zinc-200 text-xs font-mono tabular-nums hover:bg-zinc-100"
-                    title="拡大・位置・回転をリセット"
+                    title="ページ全体へフィット"
                   >
                     {zoomPercent}%
                   </button>
@@ -1521,11 +1530,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   className="w-full min-h-[34px] flex items-center justify-center gap-1.5 rounded-xl bg-zinc-100 text-[11px] font-medium text-zinc-700 hover:bg-zinc-200/80 transition-colors"
                 >
                   <Compass className="w-3.5 h-3.5" />
-                  <span>原点・拡大・角度をリセット</span>
+                  <span>ページ全体へフィット</span>
                 </button>
               </div>
 
-              {/* Boards & Image Export */}
+              {/* Notebooks, TOC & Export */}
               <div className="space-y-1.5 pt-2.5 border-t border-zinc-100">
                 <button
                   type="button"
@@ -1537,7 +1546,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 >
                   <span className="flex items-center gap-2">
                     <Download className="w-4 h-4 shrink-0" />
-                    <span>画像を保存（表示／選択範囲）</span>
+                    <span>ページを書き出し（画像／PDF）</span>
                   </span>
                   <span className="font-mono text-[10px] text-zinc-300">
                     {shortcutHints.exportImage}
@@ -1548,12 +1557,29 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   type="button"
                   onClick={() => {
                     onSetActivePopover(null);
-                    onOpenBoardDrawer();
+                    onOpenTocDrawer();
+                  }}
+                  className="w-full min-h-[38px] px-3 flex items-center justify-between rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <ListTree className="w-4 h-4 text-zinc-600 shrink-0" />
+                    <span>目次・全ページ管理</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-zinc-400">
+                    {shortcutHints.toggleToc}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onSetActivePopover(null);
+                    onOpenNotebookDrawer();
                   }}
                   className="w-full min-h-[38px] px-3 flex items-center gap-2.5 rounded-xl hover:bg-zinc-100 text-xs font-medium text-zinc-800 transition-colors"
                 >
-                  <FolderOpen className="w-4 h-4 text-zinc-600 shrink-0" />
-                  <span>ボード一覧・切替</span>
+                  <BookOpen className="w-4 h-4 text-zinc-600 shrink-0" />
+                  <span>本棚・ノート一覧</span>
                 </button>
 
                 <button
@@ -1947,7 +1973,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <button
                     type="button"
                     onClick={() => togglePopover('layers')}
-                    title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${board.layers.length}) · タップでレイヤー一覧`}
+                    title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${page.layers.length}) · タップでレイヤー一覧`}
                     aria-label="レイヤー一覧を開く"
                     aria-expanded={activePopover === 'layers'}
                     className={`w-full py-1 flex flex-col items-center justify-center rounded-lg transition-colors ${
@@ -1958,7 +1984,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   >
                     <Layers className="w-3.5 h-3.5 shrink-0" />
                     <span className="text-[10px] font-mono tabular-nums font-semibold leading-none mt-0.5">
-                      {activeLayerObj?.index ?? 1}/{board.layers.length}
+                      {activeLayerObj?.index ?? 1}/{page.layers.length}
                     </span>
                   </button>
                   <button
@@ -1976,10 +2002,10 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                 <>
                   <div
                     className={`grid ${
-                      board.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                      page.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
                     } gap-0.5 p-0.5 rounded-xl bg-zinc-100/90`}
                   >
-                    {board.layers.map((layer) => {
+                    {page.layers.map((layer) => {
                       const selected = layer.id === activeLayerId;
                       return (
                         <button
@@ -1995,7 +2021,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                           aria-label={`${layer.name}を選択`}
                           aria-pressed={selected}
                           className={`${
-                            board.layers.length === 1
+                            page.layers.length === 1
                               ? 'w-[36px] h-[22px]'
                               : 'w-[20px] h-[20px]'
                           } flex items-center justify-center rounded-md text-[10px] font-mono tabular-nums font-semibold transition-colors ${
@@ -2014,8 +2040,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <button
                     type="button"
                     onClick={() => togglePopover('layers')}
-                    title={`レイヤー詳細・背景カラー (${shortcutHints.toggleLayers})`}
-                    aria-label="レイヤー詳細・背景カラーを開く"
+                    title={`レイヤー詳細・用紙設定 (${shortcutHints.toggleLayers})`}
+                    aria-label="レイヤー詳細・用紙設定を開く"
                     aria-expanded={activePopover === 'layers'}
                     className={`w-[42px] h-[34px] flex items-center justify-center rounded-xl transition-colors ${
                       activePopover === 'layers'
@@ -2039,7 +2065,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <button
                     type="button"
                     onClick={() => togglePopover('layers')}
-                    title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${board.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
+                    title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${page.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
                     aria-label="レイヤー一覧を開く"
                     aria-expanded={activePopover === 'layers'}
                     className={`sm:hidden h-[38px] px-2 flex items-center justify-center gap-1 rounded-xl border transition-colors whitespace-nowrap shrink-0 ${
@@ -2050,7 +2076,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   >
                     <Layers className="w-3.5 h-3.5 shrink-0" />
                     <span className="text-[11px] font-mono tabular-nums font-semibold">
-                      L{activeLayerObj?.index ?? 1}/{board.layers.length}
+                      L{activeLayerObj?.index ?? 1}/{page.layers.length}
                     </span>
                   </button>
 
@@ -2069,7 +2095,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     <button
                       type="button"
                       onClick={() => togglePopover('layers')}
-                      title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${board.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
+                      title={`${activeLayerObj?.name ?? 'レイヤー'} (${activeLayerObj?.index ?? 1}/${page.layers.length}) · レイヤー一覧 (${shortcutHints.toggleLayers})`}
                       aria-label="レイヤー一覧を開く"
                       aria-expanded={activePopover === 'layers'}
                       className={`h-[34px] px-2.5 flex items-center justify-center gap-1.5 rounded-lg transition-colors whitespace-nowrap ${
@@ -2086,7 +2112,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                             : ''
                         }`}
                       >
-                        L{activeLayerObj?.index ?? 1}/{board.layers.length}
+                        L{activeLayerObj?.index ?? 1}/{page.layers.length}
                       </span>
                     </button>
                     <button
@@ -2107,24 +2133,24 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                   <button
                     type="button"
                     onClick={() => togglePopover('layers')}
-                    title={`レイヤー・背景カラー (${shortcutHints.toggleLayers})`}
+                    title={`レイヤー・用紙設定 (${shortcutHints.toggleLayers})`}
                     aria-label="レイヤー詳細を開く"
                     aria-expanded={activePopover === 'layers'}
                     className={`sm:hidden grid ${
-                      board.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                      page.layers.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
                     } gap-0.5 p-1 rounded-xl border transition-colors ${
                       activePopover === 'layers'
                         ? 'bg-zinc-900 border-zinc-900'
                         : 'bg-zinc-100/90 border-transparent hover:bg-zinc-200/70'
                     }`}
                   >
-                    {board.layers.map((layer) => {
+                    {page.layers.map((layer) => {
                       const selected = layer.id === activeLayerId;
                       return (
                         <span
                           key={layer.id}
                           className={`${
-                            board.layers.length === 1
+                            page.layers.length === 1
                               ? 'w-[28px] h-[28px] text-[11px]'
                               : 'w-[16px] h-[16px] text-[9px]'
                           } flex items-center justify-center rounded-[4px] font-mono tabular-nums font-semibold ${
@@ -2147,7 +2173,7 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
                   {/* Direct 1-N buttons + detail button on tablet/desktop horizontal (sm:+) */}
                   <div className="hidden sm:flex items-center gap-0.5 bg-zinc-100/90 p-0.5 rounded-xl">
-                    {board.layers.map((layer) => {
+                    {page.layers.map((layer) => {
                       const selected = layer.id === activeLayerId;
                       return (
                         <button
@@ -2177,8 +2203,8 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
                     <button
                       type="button"
                       onClick={() => togglePopover('layers')}
-                      title={`レイヤー詳細・背景カラー (${shortcutHints.toggleLayers})`}
-                      aria-label="レイヤー詳細・背景カラーを開く"
+                      title={`レイヤー詳細・用紙設定 (${shortcutHints.toggleLayers})`}
+                      aria-label="レイヤー詳細・用紙設定を開く"
                       aria-expanded={activePopover === 'layers'}
                       className={`w-[34px] h-[34px] flex items-center justify-center rounded-lg transition-colors ${
                         activePopover === 'layers'
@@ -2279,11 +2305,11 @@ export const UnifiedEdgeDock: React.FC<UnifiedEdgeDockProps> = ({
 
           <div className={dividerClass} />
 
-          {/* 9. Integrated Menu (Zoom/Rotate, Boards, Export, Dock Edge, Shortcuts, PWA) */}
+          {/* 9. Integrated Menu (Zoom/Rotate, Notebooks/TOC, Export, Dock Edge, Shortcuts, PWA) */}
           <button
             type="button"
             onClick={() => togglePopover('more')}
-            title="メニュー（表示・回転・ボード一覧・保存・配置切替・設定）"
+            title="メニュー（表示・回転・本棚・目次・保存・配置切替・設定）"
             aria-label="メニューを開く"
             aria-expanded={activePopover === 'more'}
             className={`${

@@ -1,7 +1,73 @@
 export type LayerId = string;
 
 export const MIN_LAYERS = 1;
-export const MAX_LAYERS = 20;
+export const MAX_LAYERS = 8;
+
+export const PAGE_WIDTH = 1536;
+export const PAGE_HEIGHT = 2048;
+export const PAGE_TILE_COLS = 3;
+export const PAGE_TILE_ROWS = 4;
+export const DESK_MAT_BG = '#F4F4F5';
+
+export type BindingDirection = 'ltr' | 'rtl';
+
+export type BookmarkColor =
+  | 'graphite'
+  | 'indigo'
+  | 'emerald'
+  | 'amber'
+  | 'rose'
+  | 'violet';
+
+export interface BookmarkColorMeta {
+  id: BookmarkColor;
+  name: string;
+  hex: string;
+}
+
+export const BOOKMARK_COLORS: readonly BookmarkColorMeta[] = [
+  {id: 'graphite', name: 'グラファイト', hex: '#3F3F46'},
+  {id: 'indigo', name: 'インディゴ', hex: '#4F46E5'},
+  {id: 'emerald', name: 'エメラルド', hex: '#059669'},
+  {id: 'amber', name: 'アンバー', hex: '#D97706'},
+  {id: 'rose', name: 'ローズ', hex: '#E11D48'},
+  {id: 'violet', name: 'バイオレット', hex: '#7C3AED'},
+] as const;
+
+export function getBookmarkColorMeta(
+  color: BookmarkColor | null | undefined
+): BookmarkColorMeta | null {
+  if (!color) return null;
+  return BOOKMARK_COLORS.find((c) => c.id === color) ?? null;
+}
+
+export function isBookmarkColor(value: unknown): value is BookmarkColor {
+  return (
+    value === 'graphite' ||
+    value === 'indigo' ||
+    value === 'emerald' ||
+    value === 'amber' ||
+    value === 'rose' ||
+    value === 'violet'
+  );
+}
+
+export interface NotebookCoverColorMeta {
+  name: string;
+  hex: string;
+  textLight: boolean;
+}
+
+export const NOTEBOOK_COVER_COLORS: readonly NotebookCoverColorMeta[] = [
+  {name: 'スミ黒', hex: '#18181B', textLight: true},
+  {name: 'スレート', hex: '#475569', textLight: true},
+  {name: 'ネイビー', hex: '#1E3A8A', textLight: true},
+  {name: 'フォレスト', hex: '#065F46', textLight: true},
+  {name: 'テラコッタ', hex: '#9A3412', textLight: true},
+  {name: 'バーガンディ', hex: '#881337', textLight: true},
+  {name: 'サンド', hex: '#78716C', textLight: true},
+  {name: 'リネン', hex: '#E4E4E7', textLight: false},
+] as const;
 
 export interface LayerConfig {
   id: LayerId;
@@ -115,6 +181,56 @@ export interface BoardGridSettings {
   spacing: number; // 16 to 160 world px
 }
 
+export interface PaperStyle {
+  backgroundColor: string;
+  grid: BoardGridSettings;
+}
+
+export interface PageRecord {
+  id: string;
+  notebookId: string;
+  title: string;
+  bookmarkColor: BookmarkColor | null;
+  backgroundColor: string;
+  grid: BoardGridSettings;
+  layers: LayerConfig[];
+  thumbnailDataUrl?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NotebookRecord {
+  id: string;
+  title: string;
+  coverColor: string;
+  bindingDirection: BindingDirection;
+  defaultPaper: PaperStyle;
+  pageIds: string[];
+  lastOpenedPageId: string;
+  preferSinglePageInLandscape: boolean;
+  coverThumbnailDataUrl?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PageTileRecord {
+  key: string; // `${notebookId}:${pageId}:${layerId}:${tx}:${ty}`
+  notebookId: string;
+  pageId: string;
+  layerId: LayerId;
+  tx: number;
+  ty: number;
+  blob: Blob;
+  updatedAt: number;
+}
+
+export interface PageSlot {
+  page: PageRecord;
+  pageIndex: number; // 0-based index in notebook.pageIds
+  offsetX: number; // 0 for single or left page, PAGE_WIDTH for right page in spread
+  side: 'single' | 'left' | 'right';
+}
+
 export interface BoardRecord {
   id: string;
   title: string;
@@ -137,14 +253,8 @@ export interface TileRecord {
   updatedAt: number;
 }
 
-export interface CropRectScreen {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
-
-export type ExportScope = 'viewport' | 'selection';
+export type NoteExportScope = 'page' | 'spread' | 'all';
+export type NoteExportFormat = 'png' | 'jpeg' | 'pdf';
 export type ExportFormat = 'png' | 'jpeg';
 
 export type CreativeToolType =
@@ -600,3 +710,297 @@ export const PRESET_SWATCHES: readonly string[] = [
   '#DB2777', // Rose
   '#FFFFFF', // White
 ];
+
+export interface PaperPreset {
+  id: string;
+  name: string;
+  paper: PaperStyle;
+}
+
+export const PAPER_PRESETS: readonly PaperPreset[] = [
+  {
+    id: 'blank-white',
+    name: '白紙',
+    paper: {
+      backgroundColor: '#FFFFFF',
+      grid: {
+        visible: false,
+        type: 'ruled',
+        color: '#94A3B8',
+        opacity: 0.35,
+        spacing: 48,
+      },
+    },
+  },
+  {
+    id: 'ruled-white',
+    name: '横罫',
+    paper: {
+      backgroundColor: '#FFFFFF',
+      grid: {
+        visible: true,
+        type: 'ruled',
+        color: '#94A3B8',
+        opacity: 0.38,
+        spacing: 56,
+      },
+    },
+  },
+  {
+    id: 'grid-white',
+    name: '方眼',
+    paper: {
+      backgroundColor: '#FFFFFF',
+      grid: {
+        visible: true,
+        type: 'grid',
+        color: '#94A3B8',
+        opacity: 0.32,
+        spacing: 48,
+      },
+    },
+  },
+  {
+    id: 'dot-white',
+    name: 'ドット',
+    paper: {
+      backgroundColor: '#FFFFFF',
+      grid: {
+        visible: true,
+        type: 'dot',
+        color: '#94A3B8',
+        opacity: 0.55,
+        spacing: 48,
+      },
+    },
+  },
+  {
+    id: 'cream-ruled',
+    name: '生成り横罫',
+    paper: {
+      backgroundColor: '#FAF7F0',
+      grid: {
+        visible: true,
+        type: 'ruled',
+        color: '#A1A1AA',
+        opacity: 0.4,
+        spacing: 56,
+      },
+    },
+  },
+  {
+    id: 'dark-grid',
+    name: 'ダーク方眼',
+    paper: {
+      backgroundColor: '#18181B',
+      grid: {
+        visible: true,
+        type: 'grid',
+        color: '#FFFFFF',
+        opacity: 0.16,
+        spacing: 48,
+      },
+    },
+  },
+] as const;
+
+export function createDefaultPaperStyle(): PaperStyle {
+  return {
+    backgroundColor: DEFAULT_CANVAS_BG,
+    grid: {
+      visible: true,
+      type: 'ruled',
+      color: '#94A3B8',
+      opacity: 0.35,
+      spacing: 56,
+    },
+  };
+}
+
+export function resolvePaperStyle(raw?: Partial<PaperStyle> | null): PaperStyle {
+  const def = createDefaultPaperStyle();
+  if (!raw || typeof raw !== 'object') return def;
+  const bg =
+    typeof raw.backgroundColor === 'string' &&
+    /^#[0-9A-Fa-f]{3,8}$/.test(raw.backgroundColor.trim())
+      ? raw.backgroundColor.trim()
+      : def.backgroundColor;
+  return {
+    backgroundColor: bg,
+    grid: resolveBoardGridSettings(raw.grid),
+  };
+}
+
+export function createNewPage(
+  notebookId: string,
+  paperStyle?: Partial<PaperStyle> | null,
+  options?: {
+    title?: string;
+    bookmarkColor?: BookmarkColor | null;
+    id?: string;
+  }
+): PageRecord {
+  const now = Date.now();
+  const paper = resolvePaperStyle(paperStyle);
+  return {
+    id:
+      options?.id ??
+      `page-${now}-${Math.random().toString(36).slice(2, 8)}`,
+    notebookId,
+    title: options?.title ?? '',
+    bookmarkColor: options?.bookmarkColor ?? null,
+    backgroundColor: paper.backgroundColor,
+    grid: {...paper.grid},
+    layers: createDefaultLayers().slice(0, 2), // Clean 2 default layers per page (expandable 1-8)
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+export function createNewNotebook(options?: {
+  title?: string;
+  coverColor?: string;
+  bindingDirection?: BindingDirection;
+  defaultPaper?: Partial<PaperStyle>;
+  initialPageCount?: number;
+}): {notebook: NotebookRecord; pages: PageRecord[]} {
+  const now = Date.now();
+  const notebookId = `nb-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const paper = resolvePaperStyle(options?.defaultPaper);
+  const pageCount = Math.max(1, options?.initialPageCount ?? 2);
+  const pages: PageRecord[] = [];
+  for (let i = 0; i < pageCount; i++) {
+    pages.push(
+      createNewPage(notebookId, paper, {
+        id: `page-${now}-${i.toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      })
+    );
+  }
+  const notebook: NotebookRecord = {
+    id: notebookId,
+    title: options?.title?.trim() || '新しいノート',
+    coverColor: options?.coverColor || NOTEBOOK_COVER_COLORS[0].hex,
+    bindingDirection: options?.bindingDirection === 'rtl' ? 'rtl' : 'ltr',
+    defaultPaper: paper,
+    pageIds: pages.map((p) => p.id),
+    lastOpenedPageId: pages[0].id,
+    preferSinglePageInLandscape: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  return {notebook, pages};
+}
+
+export function normalizePageRecord(
+  raw: unknown,
+  fallbackNotebookId: string
+): PageRecord {
+  const now = Date.now();
+  const obj = (raw && typeof raw === 'object' ? raw : {}) as Partial<PageRecord>;
+  const id =
+    typeof obj.id === 'string' && obj.id.trim().length > 0
+      ? obj.id.trim().slice(0, 80)
+      : `page-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const notebookId =
+    typeof obj.notebookId === 'string' && obj.notebookId.trim().length > 0
+      ? obj.notebookId.trim().slice(0, 80)
+      : fallbackNotebookId;
+  const bg =
+    typeof obj.backgroundColor === 'string' &&
+    /^#[0-9A-Fa-f]{3,8}$/.test(obj.backgroundColor.trim())
+      ? obj.backgroundColor.trim()
+      : DEFAULT_CANVAS_BG;
+  const thumb =
+    typeof obj.thumbnailDataUrl === 'string' &&
+    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(
+      obj.thumbnailDataUrl
+    ) &&
+    obj.thumbnailDataUrl.length < 1_500_000
+      ? obj.thumbnailDataUrl
+      : undefined;
+
+  return {
+    id,
+    notebookId,
+    title:
+      typeof obj.title === 'string' ? obj.title.trim().slice(0, 80) : '',
+    bookmarkColor: isBookmarkColor(obj.bookmarkColor)
+      ? obj.bookmarkColor
+      : null,
+    backgroundColor: bg,
+    grid: resolveBoardGridSettings(obj.grid),
+    layers: normalizeLayersList(obj.layers),
+    thumbnailDataUrl: thumb,
+    createdAt:
+      typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+        ? obj.createdAt
+        : now,
+    updatedAt:
+      typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+        ? obj.updatedAt
+        : now,
+  };
+}
+
+export function normalizeNotebookRecord(raw: unknown): NotebookRecord {
+  const now = Date.now();
+  const obj = (
+    raw && typeof raw === 'object' ? raw : {}
+  ) as Partial<NotebookRecord>;
+  const id =
+    typeof obj.id === 'string' && obj.id.trim().length > 0
+      ? obj.id.trim().slice(0, 80)
+      : `nb-${now}-${Math.random().toString(36).slice(2, 8)}`;
+  const coverColor =
+    typeof obj.coverColor === 'string' &&
+    /^#[0-9A-Fa-f]{3,8}$/.test(obj.coverColor.trim())
+      ? obj.coverColor.trim()
+      : NOTEBOOK_COVER_COLORS[0].hex;
+  const pageIds = Array.isArray(obj.pageIds)
+    ? Array.from(
+        new Set(
+          obj.pageIds.filter(
+            (pid): pid is string =>
+              typeof pid === 'string' && pid.trim().length > 0
+          )
+        )
+      )
+    : [];
+  const lastOpenedPageId =
+    typeof obj.lastOpenedPageId === 'string' &&
+    pageIds.includes(obj.lastOpenedPageId)
+      ? obj.lastOpenedPageId
+      : pageIds[0] ?? '';
+  const coverThumb =
+    typeof obj.coverThumbnailDataUrl === 'string' &&
+    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(
+      obj.coverThumbnailDataUrl
+    ) &&
+    obj.coverThumbnailDataUrl.length < 1_500_000
+      ? obj.coverThumbnailDataUrl
+      : undefined;
+
+  return {
+    id,
+    title:
+      typeof obj.title === 'string' && obj.title.trim().length > 0
+        ? obj.title.trim().slice(0, 80)
+        : '無題ノート',
+    coverColor,
+    bindingDirection: obj.bindingDirection === 'rtl' ? 'rtl' : 'ltr',
+    defaultPaper: resolvePaperStyle(obj.defaultPaper),
+    pageIds,
+    lastOpenedPageId,
+    preferSinglePageInLandscape: Boolean(obj.preferSinglePageInLandscape),
+    coverThumbnailDataUrl: coverThumb,
+    createdAt:
+      typeof obj.createdAt === 'number' && Number.isFinite(obj.createdAt)
+        ? obj.createdAt
+        : now,
+    updatedAt:
+      typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
+        ? obj.updatedAt
+        : now,
+  };
+}
+

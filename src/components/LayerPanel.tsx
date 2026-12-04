@@ -41,6 +41,7 @@ const GRID_TYPE_OPTIONS: ReadonlyArray<{
 ];
 
 interface LayerPanelProps {
+  pageLabel?: string;
   layers: readonly LayerConfig[];
   activeLayerId: LayerId;
   backgroundColor: string;
@@ -63,6 +64,7 @@ interface LayerPanelProps {
 }
 
 export const LayerPanel: React.FC<LayerPanelProps> = ({
+  pageLabel,
   layers,
   activeLayerId,
   backgroundColor,
@@ -127,15 +129,15 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
       <div className="flex items-center justify-between gap-2 pb-3 border-b border-zinc-100">
         <div className="min-w-0">
           <div className="flex items-baseline gap-2">
-            <h2 className="text-sm font-semibold tracking-tight text-zinc-900">
-              レイヤー
+            <h2 className="text-sm font-semibold tracking-tight text-zinc-900 truncate">
+              {pageLabel ? `レイヤー · ${pageLabel}` : 'レイヤー'}
             </h2>
-            <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+            <span className="text-[11px] font-mono tabular-nums text-zinc-500 shrink-0">
               {layers.length} / {MAX_LAYERS}
             </span>
           </div>
           <p className="text-[11px] text-zinc-500 mt-0.5 truncate">
-            各層へ画像を挿入・ドロップ可
+            このページのレイヤー・用紙・罫線を個別設定
           </p>
         </div>
         <div className="flex items-center gap-1 shrink-0">
@@ -581,7 +583,7 @@ export const LayerPanel: React.FC<LayerPanelProps> = ({
       <div className="mt-3.5 pt-3 border-t border-zinc-100">
         <div className="flex items-center justify-between mb-2">
           <span className="text-xs font-semibold text-zinc-700">
-            背景カラー
+            用紙の背景カラー
           </span>
           <label
             className="flex items-center gap-1.5 text-[11px] font-mono text-zinc-600 hover:text-zinc-900 cursor-pointer"

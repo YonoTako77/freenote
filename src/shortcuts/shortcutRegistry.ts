@@ -21,6 +21,9 @@ export type ShortcutActionId =
   | 'rotateRight'
   | 'resetRotation'
   | 'resetView'
+  | 'prevPage'
+  | 'nextPage'
+  | 'toggleToc'
   | 'undo'
   | 'redo'
   | 'copySelection'
@@ -34,7 +37,7 @@ export type ShortcutCategory =
   | 'スポイト・ブラシ'
   | '描画ツール'
   | 'レイヤー'
-  | 'キャンバス操作'
+  | 'ページ・表示操作'
   | '編集・保存';
 
 export interface KeyBinding {
@@ -62,7 +65,7 @@ export interface ShortcutMeta {
 
 export type ShortcutMap = Record<ShortcutActionId, KeyBinding>;
 
-const STORAGE_KEY = 'shiroboard-shortcuts-v1';
+const STORAGE_KEY = 'shironote-shortcuts-v1';
 
 // Optional Keyboard Layout API cache (Chromium) for accurate JIS/ISO symbol resolution even when IME sends e.key === 'Process'
 let cachedLayoutMap: Map<string, string> | null = null;
@@ -178,7 +181,7 @@ export const SHORTCUT_CATEGORIES: readonly ShortcutCategory[] = [
   'スポイト・ブラシ',
   '描画ツール',
   'レイヤー',
-  'キャンバス操作',
+  'ページ・表示操作',
   '編集・保存',
 ] as const;
 
@@ -282,39 +285,57 @@ export const SHORTCUT_DEFINITIONS: readonly ShortcutMeta[] = [
   },
   {
     id: 'zoomIn',
-    category: 'キャンバス操作',
-    label: 'キャンバスを拡大',
+    category: 'ページ・表示操作',
+    label: 'ページを拡大',
     defaultBinding: {code: '', key: '+', mod: false, shift: false, alt: false},
   },
   {
     id: 'zoomOut',
-    category: 'キャンバス操作',
-    label: 'キャンバスを縮小',
+    category: 'ページ・表示操作',
+    label: 'ページを縮小',
     defaultBinding: {code: '', key: '-', mod: false, shift: false, alt: false},
   },
   {
     id: 'rotateLeft',
-    category: 'キャンバス操作',
+    category: 'ページ・表示操作',
     label: '左に15°回転',
     defaultBinding: {code: 'Comma', key: ',', mod: false, shift: false, alt: false},
   },
   {
     id: 'rotateRight',
-    category: 'キャンバス操作',
+    category: 'ページ・表示操作',
     label: '右に15°回転',
     defaultBinding: {code: 'Period', key: '.', mod: false, shift: false, alt: false},
   },
   {
     id: 'resetRotation',
-    category: 'キャンバス操作',
+    category: 'ページ・表示操作',
     label: '回転を0°に戻す',
     defaultBinding: {code: 'KeyR', key: 'R', mod: false, shift: false, alt: false},
   },
   {
     id: 'resetView',
-    category: 'キャンバス操作',
-    label: '表示をリセット（原点・100%・0°）',
+    category: 'ページ・表示操作',
+    label: 'ページ全体にフィット（位置・拡大・角度リセット）',
     defaultBinding: {code: 'Digit0', key: '0', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'prevPage',
+    category: 'ページ・表示操作',
+    label: '前のページ／見開きへ戻る',
+    defaultBinding: {code: 'ArrowLeft', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'nextPage',
+    category: 'ページ・表示操作',
+    label: '次のページ／見開きへ進む',
+    defaultBinding: {code: 'ArrowRight', mod: false, shift: false, alt: false},
+  },
+  {
+    id: 'toggleToc',
+    category: 'ページ・表示操作',
+    label: '目次・全ページパネルを開閉',
+    defaultBinding: {code: 'KeyT', key: 'T', mod: false, shift: false, alt: false},
   },
   {
     id: 'undo',

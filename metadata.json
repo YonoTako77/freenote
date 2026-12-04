@@ -1,6 +1,6 @@
 {
-  "name": "ShiroBoard",
-  "description": "無限に続く白いラクガキ帳。固定4レイヤー・多彩な画材・回転拡大・範囲保存・オフライン対応のフリーボードPWAアプリ。",
+  "name": "ShiroNote",
+  "description": "無限にめくれる白い手書きノート。横向き見開き・ページ別罫線とレイヤー・付箋目次・多彩な画材・オフライン対応のノートPWAアプリ。",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

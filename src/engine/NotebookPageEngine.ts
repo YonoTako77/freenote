@@ -2,31 +2,37 @@ import {
   BoardGridSettings,
   BrushSettings,
   CameraState,
-  CropRectScreen,
   DEFAULT_HISTORY_LIMIT,
-  ExportFormat,
+  DESK_MAT_BG,
   EyedropperSource,
   GlobalPressureSettings,
   LayerConfig,
   LayerId,
-  TileRecord,
+  NoteExportFormat,
+  NoteExportScope,
+  PAGE_HEIGHT,
+  PAGE_TILE_COLS,
+  PAGE_TILE_ROWS,
+  PAGE_WIDTH,
+  PageRecord,
+  PageSlot,
+  PageTileRecord,
   ToolType,
+  getBookmarkColorMeta,
   normalizeHistoryLimit,
 } from '../types/board';
 import {
-  loadBoardTiles,
-  makeTileDbKey,
+  loadPageTiles,
+  makePageTileDbKey,
   saveTilesBatch,
-} from '../storage/boardDb';
+} from '../storage/noteDb';
 import {
   Point2D,
   TILE_SIZE,
   WorldBounds,
   clamp,
   getBoundsOfPoints,
-  getScreenRectWorldCorners,
   getTileRangeForBounds,
-  getVisibleWorldBounds,
   hexToRgb,
   rgbToHex,
 } from './cameraMath';
@@ -53,8 +59,10 @@ import {
   PencilGraphiteRenderer,
   computePencilDabSample,
 } from './pencilEngine';
+import {PdfJpegPage, buildPdfFromJpegPages, canvasToJpegBytes} from './pdfExport';
 
 interface TileSnapshot {
+  pageId: string;
   layerId: LayerId;
   tx: number;
   ty: number;
@@ -63,22 +71,23 @@ interface TileSnapshot {
 }
 
 interface HistoryEntry {
-  tiles: Map<string, TileSnapshot>; // key: `${layerId}|${tx}|${ty}`
+  pageId: string;
+  tiles: Map<string, TileSnapshot>; // key: `${pageId}|${layerId}|${tx}|${ty}`
 }
 
 interface OilBristle {
-  offsetNorm: number; // -1 to 1 across brush width
-  widthFactor: number; // organic strand thickness multiplier
-  initialLoad: number; // starting paint reservoir
-  load: number; // current remaining paint reservoir
+  offsetNorm: number;
+  widthFactor: number;
+  initialLoad: number;
+  load: number;
   r: number;
   g: number;
   b: number;
   prevX: number;
   prevY: number;
-  shadeOffset: number; // subtle persistent tonal variation
-  ridgeWeight: number; // 0..1 intensity for subtle impasto sheen
-  phase: number; // slow organic sway phase
+  shadeOffset: number;
+  ridgeWeight: number;
+  phase: number;
 }
 
 interface OilStrokeState {
@@ -93,6 +102,8 @@ interface OilStrokeState {
 }
 
 interface ActiveStrokeState {
+  pageId: string;
+  slotOffsetX: number;
   layerId: LayerId;
   tool: ToolType;
   settings: BrushSettings;
@@ -100,10 +111,10 @@ interface ActiveStrokeState {
   hasRealPressure: boolean;
   zoom: number;
   stabilizer: OneEuroPointFilter;
-  lastRawWorld: Point2D;
-  predictedPoints: Point2D[];
-  lastWorld: Point2D;
-  lastMid: Point2D;
+  lastRawLocal: Point2D;
+  predictedPointsLocal: Point2D[];
+  lastLocal: Point2D;
+  lastMidLocal: Point2D;
   lastDrawnPoint: Point2D;
   lastDrawnRadius: number;
   lastDrawnOpacityFactor: number;
@@ -134,10 +145,11 @@ interface StrokeCompositeCache {
 
 export interface ClipboardSelectionData {
   sourceCanvas: HTMLCanvasElement;
-  sourceBounds: WorldBounds;
-  originCenter: Point2D;
-  baseRegion: SelectionRegion;
-  sourceBoardId: string;
+  sourceBounds: WorldBounds; // page-local bounds
+  originCenter: Point2D; // page-local origin center
+  baseRegion: SelectionRegion; // page-local polygon
+  sourceNotebookId: string;
+  sourcePageId: string;
   sourceLayerCount: number;
   wasCut: boolean;
   previewDataUrl: string;
@@ -151,16 +163,46 @@ interface FloatingTransformLayerEntry {
 }
 
 interface FloatingTransformBuffer {
+  pageId: string;
+  slotOffsetX: number;
   layerIds: LayerId[];
   entries: Map<LayerId, FloatingTransformLayerEntry>;
   mode: 'move' | 'duplicate' | 'paste' | 'image';
-  sourceBounds: WorldBounds;
-  originCenter: Point2D;
-  baseRegion: SelectionRegion;
-  previousSelectionMask: SelectionRegion | null;
-  transform: SelectionTransform;
+  sourceBoundsLocal: WorldBounds;
+  originCenterLocal: Point2D;
+  baseRegionLocal: SelectionRegion;
+  previousSelectionMask: {
+    pageId: string;
+    slotOffsetX: number;
+    localRegion: SelectionRegion;
+    worldRegion: SelectionRegion;
+  } | null;
+  transformLocal: SelectionTransform;
   historyEntry: HistoryEntry;
 }
+
+interface ActiveSelectionMask {
+  pageId: string;
+  slotOffsetX: number;
+  localRegion: SelectionRegion;
+  worldRegion: SelectionRegion;
+}
+
+const FULL_PAGE_TILE_RANGE = {
+  minTx: 0,
+  maxTx: PAGE_TILE_COLS - 1,
+  minTy: 0,
+  maxTy: PAGE_TILE_ROWS - 1,
+} as const;
+
+const FULL_PAGE_BOUNDS: WorldBounds = {
+  minX: 0,
+  minY: 0,
+  maxX: PAGE_WIDTH,
+  maxY: PAGE_HEIGHT,
+};
+
+const MAX_CACHED_PAGES = 28;
 
 function shortestAngleDelta(from: number, to: number): number {
   let diff = (to - from) % (Math.PI * 2);
@@ -178,13 +220,49 @@ function tileLocalKey(tx: number, ty: number): string {
   return `${tx},${ty}`;
 }
 
-function historyTileKey(layerId: LayerId, tx: number, ty: number): string {
-  return `${layerId}|${tx}|${ty}`;
+function historyTileKey(
+  pageId: string,
+  layerId: LayerId,
+  tx: number,
+  ty: number
+): string {
+  return `${pageId}|${layerId}|${tx}|${ty}`;
 }
 
 function parseTileLocalKey(key: string): {tx: number; ty: number} {
   const [txStr, tyStr] = key.split(',');
   return {tx: Number(txStr), ty: Number(tyStr)};
+}
+
+function shiftPoint(pt: Point2D, dx: number): Point2D {
+  return {x: pt.x + dx, y: pt.y};
+}
+
+function shiftBounds(bounds: WorldBounds, dx: number): WorldBounds {
+  return {
+    minX: bounds.minX + dx,
+    minY: bounds.minY,
+    maxX: bounds.maxX + dx,
+    maxY: bounds.maxY,
+  };
+}
+
+function shiftRegion(region: SelectionRegion, dx: number): SelectionRegion {
+  return {
+    shape: region.shape,
+    worldPoints: region.worldPoints.map((pt) => ({x: pt.x + dx, y: pt.y})),
+    bounds: shiftBounds(region.bounds, dx),
+  };
+}
+
+function shiftTransform(
+  transform: SelectionTransform,
+  dx: number
+): SelectionTransform {
+  return {
+    ...transform,
+    centerX: transform.centerX + dx,
+  };
 }
 
 function createTileCanvas(): HTMLCanvasElement {
@@ -257,15 +335,21 @@ function canvasToBlob(
   });
 }
 
-export class InfiniteCanvasEngine {
-  private boardId = '';
-  private layerTiles = new Map<LayerId, Map<string, HTMLCanvasElement>>();
-  private dirtyTileKeys = new Set<string>(); // `${layerId}|${tx}|${ty}`
+export class NotebookPageEngine {
+  private notebookId = '';
+  // pageId -> layerId -> "tx,ty" -> HTMLCanvasElement
+  private pageTiles = new Map<
+    string,
+    Map<LayerId, Map<string, HTMLCanvasElement>>
+  >();
+  private loadedPageIds = new Set<string>();
+  private pageTouchOrder: string[] = [];
+  private dirtyTileKeys = new Set<string>(); // `${pageId}|${layerId}|${tx}|${ty}`
   private undoStack: HistoryEntry[] = [];
   private redoStack: HistoryEntry[] = [];
   private historyLimit = DEFAULT_HISTORY_LIMIT;
   private activeStroke: ActiveStrokeState | null = null;
-  private selectionMask: SelectionRegion | null = null;
+  private selectionMask: ActiveSelectionMask | null = null;
   private floatingTransform: FloatingTransformBuffer | null = null;
   private pencilRenderer: PencilGraphiteRenderer;
   private stitchCanvas: HTMLCanvasElement | null = null;
@@ -276,11 +360,11 @@ export class InfiniteCanvasEngine {
   >();
   private persistTimer: number | null = null;
   private onHistoryChange?: () => void;
-  private onDirtyChange?: () => void;
+  private onDirtyChange?: (affectedPageIds: string[]) => void;
 
   constructor(callbacks?: {
     onHistoryChange?: () => void;
-    onDirtyChange?: () => void;
+    onDirtyChange?: (affectedPageIds: string[]) => void;
     historyLimit?: number;
   }) {
     this.onHistoryChange = callbacks?.onHistoryChange;
@@ -289,29 +373,69 @@ export class InfiniteCanvasEngine {
       this.historyLimit = normalizeHistoryLimit(callbacks.historyLimit);
     }
     this.pencilRenderer = new PencilGraphiteRenderer();
-    this.resetLayerMaps();
   }
 
   public invalidateCompositeCache(): void {
     this.strokeCompositeCache = null;
   }
 
-  private resetLayerMaps(): void {
-    this.layerTiles.clear();
-    this.strokeCompositeCache = null;
-  }
-
-  private ensureLayerMap(layerId: LayerId): Map<string, HTMLCanvasElement> {
-    let map = this.layerTiles.get(layerId);
-    if (!map) {
-      map = new Map();
-      this.layerTiles.set(layerId, map);
+  private ensurePageMap(
+    pageId: string
+  ): Map<LayerId, Map<string, HTMLCanvasElement>> {
+    let pMap = this.pageTiles.get(pageId);
+    if (!pMap) {
+      pMap = new Map();
+      this.pageTiles.set(pageId, pMap);
     }
-    return map;
+    this.touchPageLru(pageId);
+    return pMap;
   }
 
-  public getBoardId(): string {
-    return this.boardId;
+  private ensureLayerMap(
+    pageId: string,
+    layerId: LayerId
+  ): Map<string, HTMLCanvasElement> {
+    const pMap = this.ensurePageMap(pageId);
+    let lMap = pMap.get(layerId);
+    if (!lMap) {
+      lMap = new Map();
+      pMap.set(layerId, lMap);
+    }
+    return lMap;
+  }
+
+  private touchPageLru(pageId: string): void {
+    const idx = this.pageTouchOrder.indexOf(pageId);
+    if (idx >= 0) {
+      this.pageTouchOrder.splice(idx, 1);
+    }
+    this.pageTouchOrder.push(pageId);
+  }
+
+  private evictExcessPages(keepPageIds: ReadonlySet<string>): void {
+    if (this.loadedPageIds.size <= MAX_CACHED_PAGES) return;
+
+    const dirtyPages = new Set<string>();
+    for (const key of this.dirtyTileKeys) {
+      const sep = key.indexOf('|');
+      if (sep > 0) dirtyPages.add(key.slice(0, sep));
+    }
+
+    for (let i = 0; i < this.pageTouchOrder.length; ) {
+      if (this.loadedPageIds.size <= MAX_CACHED_PAGES) break;
+      const pid = this.pageTouchOrder[i];
+      if (keepPageIds.has(pid) || dirtyPages.has(pid)) {
+        i++;
+        continue;
+      }
+      this.pageTouchOrder.splice(i, 1);
+      this.loadedPageIds.delete(pid);
+      this.pageTiles.delete(pid);
+    }
+  }
+
+  public getNotebookId(): string {
+    return this.notebookId;
   }
 
   public canUndo(): boolean {
@@ -357,55 +481,117 @@ export class InfiniteCanvasEngine {
     }
   }
 
-  public getTileCount(): number {
-    let count = 0;
-    for (const map of this.layerTiles.values()) {
-      count += map.size;
-    }
-    return count;
-  }
-
-  public async loadBoard(boardId: string): Promise<void> {
-    if (this.boardId && this.dirtyTileKeys.size > 0) {
+  public async setNotebook(notebookId: string): Promise<void> {
+    if (this.notebookId === notebookId) return;
+    if (this.notebookId && this.dirtyTileKeys.size > 0) {
       await this.flushDirtyTiles();
     }
-
-    this.boardId = boardId;
-    this.resetLayerMaps();
+    this.notebookId = notebookId;
+    this.pageTiles.clear();
+    this.loadedPageIds.clear();
+    this.pageTouchOrder = [];
     this.dirtyTileKeys.clear();
     this.undoStack = [];
     this.redoStack = [];
     this.activeStroke = null;
     this.selectionMask = null;
     this.floatingTransform = null;
+    this.strokeCompositeCache = null;
     this.onHistoryChange?.();
+  }
 
-    const records = await loadBoardTiles(boardId);
-    await Promise.all(
-      records.map(async (rec) => {
-        try {
-          const bitmap = await createImageBitmap(rec.blob);
-          const canvas = createTileCanvas();
-          const ctx = canvas.getContext('2d', {willReadFrequently: true});
-          if (ctx) {
-            ctx.drawImage(bitmap, 0, 0);
-          }
-          bitmap.close();
-          const layerMap = this.ensureLayerMap(rec.layerId);
-          layerMap.set(tileLocalKey(rec.tx, rec.ty), canvas);
-        } catch {
-          // Ignore corrupted tile blob gracefully
-        }
-      })
+  public async ensurePagesLoaded(
+    notebookId: string,
+    pageIds: string[]
+  ): Promise<void> {
+    if (this.notebookId !== notebookId) {
+      await this.setNotebook(notebookId);
+    }
+
+    const toLoad = pageIds.filter(
+      (pid) => pid && !this.loadedPageIds.has(pid)
     );
+    if (toLoad.length > 0) {
+      await Promise.all(
+        toLoad.map(async (pageId) => {
+          const records = await loadPageTiles(notebookId, pageId);
+          // Guard against notebook switch mid-load
+          if (this.notebookId !== notebookId) return;
+          this.ensurePageMap(pageId);
+          await Promise.all(
+            records.map(async (rec) => {
+              if (
+                rec.tx < 0 ||
+                rec.tx >= PAGE_TILE_COLS ||
+                rec.ty < 0 ||
+                rec.ty >= PAGE_TILE_ROWS
+              ) {
+                return;
+              }
+              try {
+                const bitmap = await createImageBitmap(rec.blob);
+                if (this.notebookId !== notebookId) {
+                  bitmap.close();
+                  return;
+                }
+                const canvas = createTileCanvas();
+                const ctx = canvas.getContext('2d', {willReadFrequently: true});
+                if (ctx) {
+                  ctx.drawImage(bitmap, 0, 0);
+                }
+                bitmap.close();
+                const layerMap = this.ensureLayerMap(pageId, rec.layerId);
+                layerMap.set(tileLocalKey(rec.tx, rec.ty), canvas);
+              } catch {
+                // Ignore corrupted tile blob gracefully
+              }
+            })
+          );
+          this.loadedPageIds.add(pageId);
+          this.touchPageLru(pageId);
+        })
+      );
+    }
+
+    for (const pid of pageIds) {
+      if (pid) this.touchPageLru(pid);
+    }
+    this.evictExcessPages(new Set(pageIds));
+    this.invalidateCompositeCache();
+  }
+
+  public removePageFromMemory(pageId: string): void {
+    if (this.activeStroke?.pageId === pageId) {
+      this.activeStroke = null;
+    }
+    if (this.floatingTransform?.pageId === pageId) {
+      this.floatingTransform = null;
+    }
+    if (this.selectionMask?.pageId === pageId) {
+      this.selectionMask = null;
+    }
+    this.pageTiles.delete(pageId);
+    this.loadedPageIds.delete(pageId);
+    const idx = this.pageTouchOrder.indexOf(pageId);
+    if (idx >= 0) this.pageTouchOrder.splice(idx, 1);
+
+    const prefix = `${pageId}|`;
+    for (const key of Array.from(this.dirtyTileKeys)) {
+      if (key.startsWith(prefix)) this.dirtyTileKeys.delete(key);
+    }
+    this.undoStack = this.undoStack.filter((e) => e.pageId !== pageId);
+    this.redoStack = this.redoStack.filter((e) => e.pageId !== pageId);
+    this.invalidateCompositeCache();
+    this.onHistoryChange?.();
   }
 
   private getOrCreateTile(
+    pageId: string,
     layerId: LayerId,
     tx: number,
     ty: number
   ): HTMLCanvasElement {
-    const layerMap = this.ensureLayerMap(layerId);
+    const layerMap = this.ensureLayerMap(pageId, layerId);
     const key = tileLocalKey(tx, ty);
     let tile = layerMap.get(key);
     if (!tile) {
@@ -417,14 +603,18 @@ export class InfiniteCanvasEngine {
 
   private snapshotTileForHistory(
     entry: HistoryEntry,
+    pageId: string,
     layerId: LayerId,
     tx: number,
     ty: number
   ): void {
-    const hKey = historyTileKey(layerId, tx, ty);
+    const hKey = historyTileKey(pageId, layerId, tx, ty);
     if (entry.tiles.has(hKey)) return;
 
-    const existing = this.layerTiles.get(layerId)?.get(tileLocalKey(tx, ty));
+    const existing = this.pageTiles
+      .get(pageId)
+      ?.get(layerId)
+      ?.get(tileLocalKey(tx, ty));
     let before: ImageData | null = null;
     if (existing) {
       const ctx = existing.getContext('2d', {willReadFrequently: true});
@@ -432,15 +622,16 @@ export class InfiniteCanvasEngine {
         before = ctx.getImageData(0, 0, TILE_SIZE, TILE_SIZE);
       }
     }
-    entry.tiles.set(hKey, {layerId, tx, ty, before});
+    entry.tiles.set(hKey, {pageId, layerId, tx, ty, before});
   }
 
   private finalizeHistoryEntry(entry: HistoryEntry): void {
     if (entry.tiles.size === 0) return;
 
     for (const snap of entry.tiles.values()) {
-      const tile = this.layerTiles
-        .get(snap.layerId)
+      const tile = this.pageTiles
+        .get(snap.pageId)
+        ?.get(snap.layerId)
         ?.get(tileLocalKey(snap.tx, snap.ty));
       if (tile) {
         const ctx = tile.getContext('2d', {willReadFrequently: true});
@@ -450,7 +641,9 @@ export class InfiniteCanvasEngine {
       } else {
         snap.after = null;
       }
-      this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
+      this.dirtyTileKeys.add(
+        historyTileKey(snap.pageId, snap.layerId, snap.tx, snap.ty)
+      );
     }
 
     this.undoStack.push(entry);
@@ -458,124 +651,148 @@ export class InfiniteCanvasEngine {
       this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
     }
     this.redoStack = [];
+    this.invalidateCompositeCache();
     this.onHistoryChange?.();
     this.schedulePersist();
   }
 
   private rollbackHistoryEntry(entry: HistoryEntry): void {
     for (const snap of entry.tiles.values()) {
-      const layerMap = this.ensureLayerMap(snap.layerId);
+      const layerMap = this.ensureLayerMap(snap.pageId, snap.layerId);
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.before) {
-        const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
+        const tile = this.getOrCreateTile(
+          snap.pageId,
+          snap.layerId,
+          snap.tx,
+          snap.ty
+        );
         const ctx = tile.getContext('2d', {willReadFrequently: true});
         ctx?.putImageData(snap.before, 0, 0);
       } else {
         layerMap.delete(lKey);
       }
     }
+    this.invalidateCompositeCache();
   }
 
   public hasActiveStroke(): boolean {
     return this.activeStroke !== null;
   }
 
-  public undo(options?: {deferPersist?: boolean}): boolean {
+  public undo(options?: {deferPersist?: boolean}): string | null {
     if (this.activeStroke) {
       this.endStroke();
     }
     const entry = this.undoStack.pop();
-    if (!entry) return false;
+    if (!entry) return null;
 
     for (const snap of entry.tiles.values()) {
-      const layerMap = this.ensureLayerMap(snap.layerId);
+      const layerMap = this.ensureLayerMap(snap.pageId, snap.layerId);
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.before) {
-        const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
+        const tile = this.getOrCreateTile(
+          snap.pageId,
+          snap.layerId,
+          snap.tx,
+          snap.ty
+        );
         const ctx = tile.getContext('2d', {willReadFrequently: true});
         ctx?.putImageData(snap.before, 0, 0);
       } else {
         layerMap.delete(lKey);
       }
-      this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
+      this.dirtyTileKeys.add(
+        historyTileKey(snap.pageId, snap.layerId, snap.tx, snap.ty)
+      );
     }
 
     this.redoStack.push(entry);
     if (this.redoStack.length > this.historyLimit) {
       this.redoStack.splice(0, this.redoStack.length - this.historyLimit);
     }
+    this.invalidateCompositeCache();
     this.onHistoryChange?.();
     if (!options?.deferPersist) {
       this.schedulePersist();
     }
-    return true;
+    return entry.pageId;
   }
 
-  public redo(options?: {deferPersist?: boolean}): boolean {
+  public redo(options?: {deferPersist?: boolean}): string | null {
     if (this.activeStroke) {
       this.endStroke();
     }
     const entry = this.redoStack.pop();
-    if (!entry) return false;
+    if (!entry) return null;
 
     for (const snap of entry.tiles.values()) {
-      const layerMap = this.ensureLayerMap(snap.layerId);
+      const layerMap = this.ensureLayerMap(snap.pageId, snap.layerId);
       const lKey = tileLocalKey(snap.tx, snap.ty);
       if (snap.after) {
-        const tile = this.getOrCreateTile(snap.layerId, snap.tx, snap.ty);
+        const tile = this.getOrCreateTile(
+          snap.pageId,
+          snap.layerId,
+          snap.tx,
+          snap.ty
+        );
         const ctx = tile.getContext('2d', {willReadFrequently: true});
         ctx?.putImageData(snap.after, 0, 0);
       } else {
         layerMap.delete(lKey);
       }
-      this.dirtyTileKeys.add(historyTileKey(snap.layerId, snap.tx, snap.ty));
+      this.dirtyTileKeys.add(
+        historyTileKey(snap.pageId, snap.layerId, snap.tx, snap.ty)
+      );
     }
 
     this.undoStack.push(entry);
     if (this.undoStack.length > this.historyLimit) {
       this.undoStack.splice(0, this.undoStack.length - this.historyLimit);
     }
+    this.invalidateCompositeCache();
     this.onHistoryChange?.();
     if (!options?.deferPersist) {
       this.schedulePersist();
     }
-    return true;
+    return entry.pageId;
   }
 
-  public clearLayer(layerId: LayerId): void {
+  public clearLayer(pageId: string, layerId: LayerId): void {
     if (this.activeStroke) {
       this.endStroke();
     }
-    const layerMap = this.layerTiles.get(layerId);
+    const layerMap = this.pageTiles.get(pageId)?.get(layerId);
     if (!layerMap || layerMap.size === 0) return;
 
-    const entry: HistoryEntry = {tiles: new Map()};
+    const entry: HistoryEntry = {pageId, tiles: new Map()};
     for (const key of Array.from(layerMap.keys())) {
       const {tx, ty} = parseTileLocalKey(key);
-      this.snapshotTileForHistory(entry, layerId, tx, ty);
+      this.snapshotTileForHistory(entry, pageId, layerId, tx, ty);
       layerMap.delete(key);
     }
     this.finalizeHistoryEntry(entry);
   }
 
-  public hasLayerPixels(layerId: LayerId): boolean {
-    const layerMap = this.layerTiles.get(layerId);
+  public hasLayerPixels(pageId: string, layerId: LayerId): boolean {
+    const layerMap = this.pageTiles.get(pageId)?.get(layerId);
     if (!layerMap || layerMap.size === 0) return false;
     for (const tile of layerMap.values()) {
-      if (!isCanvasEmpty(tile)) {
-        return true;
-      }
+      if (!isCanvasEmpty(tile)) return true;
     }
     return false;
   }
 
-  public deleteLayerTiles(layerId: LayerId): void {
-    if (this.activeStroke?.layerId === layerId) {
+  public deleteLayerTiles(pageId: string, layerId: LayerId): void {
+    if (
+      this.activeStroke?.pageId === pageId &&
+      this.activeStroke?.layerId === layerId
+    ) {
       this.activeStroke = null;
     }
-    this.layerTiles.delete(layerId);
+    this.pageTiles.get(pageId)?.delete(layerId);
 
-    const prefix = `${layerId}|`;
+    const prefix = `${pageId}|${layerId}|`;
     for (const key of Array.from(this.dirtyTileKeys)) {
       if (key.startsWith(prefix)) {
         this.dirtyTileKeys.delete(key);
@@ -585,9 +802,11 @@ export class InfiniteCanvasEngine {
     const purgeStack = (stack: HistoryEntry[]): HistoryEntry[] => {
       const next: HistoryEntry[] = [];
       for (const entry of stack) {
-        for (const [hKey, snap] of Array.from(entry.tiles.entries())) {
-          if (snap.layerId === layerId) {
-            entry.tiles.delete(hKey);
+        if (entry.pageId === pageId) {
+          for (const [hKey, snap] of Array.from(entry.tiles.entries())) {
+            if (snap.layerId === layerId) {
+              entry.tiles.delete(hKey);
+            }
           }
         }
         if (entry.tiles.size > 0) {
@@ -599,38 +818,48 @@ export class InfiniteCanvasEngine {
 
     this.undoStack = purgeStack(this.undoStack);
     this.redoStack = purgeStack(this.redoStack);
+    this.invalidateCompositeCache();
     this.onHistoryChange?.();
   }
 
   private sampleLayerPixel(
+    pageId: string,
     layerId: LayerId,
-    wx: number,
-    wy: number
+    lxWorld: number,
+    lyWorld: number
   ): {r: number; g: number; b: number; a: number} | null {
-    const tx = Math.floor(wx / TILE_SIZE);
-    const ty = Math.floor(wy / TILE_SIZE);
-    const tile = this.layerTiles.get(layerId)?.get(tileLocalKey(tx, ty));
+    if (
+      lxWorld < 0 ||
+      lxWorld >= PAGE_WIDTH ||
+      lyWorld < 0 ||
+      lyWorld >= PAGE_HEIGHT
+    ) {
+      return null;
+    }
+    const tx = Math.floor(lxWorld / TILE_SIZE);
+    const ty = Math.floor(lyWorld / TILE_SIZE);
+    const tile = this.pageTiles
+      .get(pageId)
+      ?.get(layerId)
+      ?.get(tileLocalKey(tx, ty));
     if (!tile) return null;
 
-    const lx = clamp(Math.floor(wx - tx * TILE_SIZE), 0, TILE_SIZE - 1);
-    const ly = clamp(Math.floor(wy - ty * TILE_SIZE), 0, TILE_SIZE - 1);
+    const lx = clamp(Math.floor(lxWorld - tx * TILE_SIZE), 0, TILE_SIZE - 1);
+    const ly = clamp(Math.floor(lyWorld - ty * TILE_SIZE), 0, TILE_SIZE - 1);
     const ctx = tile.getContext('2d', {willReadFrequently: true});
     if (!ctx) return null;
     const data = ctx.getImageData(lx, ly, 1, 1).data;
     return {r: data[0], g: data[1], b: data[2], a: data[3]};
   }
 
-  /**
-   * Batched per-tile bounding-box readback so multi-bristle oil sampling
-   * executes at most 1 getImageData per touched tile instead of N separate calls.
-   */
   private sampleLayerPixelsBatch(
+    pageId: string,
     layerId: LayerId,
     points: Point2D[]
   ): Array<{r: number; g: number; b: number; a: number} | null> {
     const results: Array<{r: number; g: number; b: number; a: number} | null> =
       new Array(points.length).fill(null);
-    const layerMap = this.layerTiles.get(layerId);
+    const layerMap = this.pageTiles.get(pageId)?.get(layerId);
     if (!layerMap || layerMap.size === 0 || points.length === 0) {
       return results;
     }
@@ -642,6 +871,9 @@ export class InfiniteCanvasEngine {
 
     for (let i = 0; i < points.length; i++) {
       const p = points[i];
+      if (p.x < 0 || p.x >= PAGE_WIDTH || p.y < 0 || p.y >= PAGE_HEIGHT) {
+        continue;
+      }
       const tx = Math.floor(p.x / TILE_SIZE);
       const ty = Math.floor(p.y / TILE_SIZE);
       const key = tileLocalKey(tx, ty);
@@ -693,9 +925,10 @@ export class InfiniteCanvasEngine {
   }
 
   private createOilStrokeState(
+    pageId: string,
     layerId: LayerId,
     settings: BrushSettings,
-    worldPos: Point2D,
+    localPos: Point2D,
     initialRadius: number
   ): OilStrokeState {
     const count = clamp(Math.round(initialRadius * 0.95), 7, 22);
@@ -703,7 +936,6 @@ export class InfiniteCanvasEngine {
     const mix = clamp(settings.oilMix ?? 0.58, 0, 1);
     const bristles: OilBristle[] = [];
 
-    // Sample a small organic cluster at stroke origin to seed initial wet colors
     const samplePts: Point2D[] = [];
     const meta: Array<{
       offsetNorm: number;
@@ -724,7 +956,11 @@ export class InfiniteCanvasEngine {
       const offsetNorm = clamp(baseNorm + (h1 - 0.5) * 0.14, -0.96, 0.96);
       const centerWeight = 1 - Math.abs(offsetNorm) * 0.35;
       const widthFactor = (0.76 + h2 * 0.48) * (0.88 + centerWeight * 0.22);
-      const initialLoad = clamp(0.8 + centerWeight * 0.22 + (h3 - 0.5) * 0.12, 0.68, 1.06);
+      const initialLoad = clamp(
+        0.8 + centerWeight * 0.22 + (h3 - 0.5) * 0.12,
+        0.68,
+        1.06
+      );
       const shadeOffset = ((i % 3) - 1) * 4.5 + (h2 - 0.5) * 5;
       const ridgeWeight = h3 > 0.42 ? 0.5 + h3 * 0.5 : 0;
       const phase = h1 * Math.PI * 2;
@@ -741,12 +977,12 @@ export class InfiniteCanvasEngine {
       const sampleAngle = t * Math.PI * 2;
       const sampleR = Math.abs(offsetNorm) * initialRadius * 0.65;
       samplePts.push({
-        x: worldPos.x + Math.cos(sampleAngle) * sampleR,
-        y: worldPos.y + Math.sin(sampleAngle) * sampleR,
+        x: localPos.x + Math.cos(sampleAngle) * sampleR,
+        y: localPos.y + Math.sin(sampleAngle) * sampleR,
       });
     }
 
-    const sampled = this.sampleLayerPixelsBatch(layerId, samplePts);
+    const sampled = this.sampleLayerPixelsBatch(pageId, layerId, samplePts);
 
     for (let i = 0; i < count; i++) {
       const m = meta[i];
@@ -770,8 +1006,8 @@ export class InfiniteCanvasEngine {
         r,
         g,
         b,
-        prevX: worldPos.x,
-        prevY: worldPos.y,
+        prevX: localPos.x,
+        prevY: localPos.y,
         shadeOffset: m.shadeOffset,
         ridgeWeight: m.ridgeWeight,
         phase: m.phase,
@@ -782,8 +1018,8 @@ export class InfiniteCanvasEngine {
       bristles,
       angle: 0,
       angleInitialized: false,
-      prevCenterX: worldPos.x,
-      prevCenterY: worldPos.y,
+      prevCenterX: localPos.x,
+      prevCenterY: localPos.y,
       prevRadius: initialRadius,
       distSinceSample: 0,
       totalDist: 0,
@@ -815,6 +1051,7 @@ export class InfiniteCanvasEngine {
     const pad = touchR + 2;
 
     this.drawAcrossTiles(
+      stroke.pageId,
       stroke.layerId,
       {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
       stroke.activeHistory,
@@ -849,7 +1086,7 @@ export class InfiniteCanvasEngine {
     const stepLen = Math.hypot(dx, dy);
     if (stepLen < 0.15) return;
 
-    const {settings, layerId, activeHistory} = stroke;
+    const {settings, pageId, layerId, activeHistory} = stroke;
     const {sizeFactor} = computeStrokeDynamicsFactors({
       curvedPressure,
       hasRealPressure: stroke.hasRealPressure,
@@ -878,7 +1115,6 @@ export class InfiniteCanvasEngine {
         b.prevY = oil.prevCenterY + initPerpY * (b.offsetNorm * initSpread);
       }
     } else {
-      // Smooth exponential angular inertia so curved strokes flex like real bristles
       const damping = clamp(stepLen / Math.max(4.5, radius * 0.72), 0.14, 0.42);
       oil.angle += shortestAngleDelta(oil.angle, targetAngle) * damping;
     }
@@ -895,8 +1131,7 @@ export class InfiniteCanvasEngine {
 
     for (let i = 0; i < count; i++) {
       const b = bristles[i];
-      const sway =
-        Math.sin(oil.totalDist * 0.018 + b.phase) * radius * 0.032;
+      const sway = Math.sin(oil.totalDist * 0.018 + b.phase) * radius * 0.032;
       const off = b.offsetNorm * spread + sway;
       nextPositions[i] = {
         x: x + perpX * off,
@@ -904,7 +1139,6 @@ export class InfiniteCanvasEngine {
       };
     }
 
-    // 1) Batched per-bristle wet color pickup + gentle lateral blending
     const mixStrength = clamp(settings.oilMix ?? 0.58, 0, 1);
     const oilLoad = clamp(settings.oilLoad ?? 0.72, 0.1, 1);
     const sampleInterval = Math.max(1.5, radius * 0.18);
@@ -920,7 +1154,7 @@ export class InfiniteCanvasEngine {
         };
       }
 
-      const sampled = this.sampleLayerPixelsBatch(layerId, samplePts);
+      const sampled = this.sampleLayerPixelsBatch(pageId, layerId, samplePts);
       const baseRgb = hexToRgb(settings.color);
 
       for (let i = 0; i < count; i++) {
@@ -932,13 +1166,11 @@ export class InfiniteCanvasEngine {
           b.r = b.r * (1 - pickup) + s.r * pickup;
           b.g = b.g * (1 - pickup) + s.g * pickup;
           b.b = b.b * (1 - pickup) + s.b * pickup;
-          // Wet underpaint lubricates bristles slightly
           b.load = Math.min(
             b.initialLoad,
             b.load + 0.024 * mixStrength * alphaFrac
           );
         } else {
-          // Gentle recharge toward selected color inversely weighted by mix strength
           const recharge =
             (1 - mixStrength * 0.85) * 0.055 * clamp(b.load, 0.12, 1);
           b.r = b.r * (1 - recharge) + baseRgb.r * recharge;
@@ -947,7 +1179,6 @@ export class InfiniteCanvasEngine {
         }
       }
 
-      // Subtle lateral diffusion between adjacent bristles for buttery creamy streaks
       if (count >= 3) {
         const tmpR = new Float32Array(count);
         const tmpG = new Float32Array(count);
@@ -970,7 +1201,6 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    // 2) Paint load / stretch depletion (outer strands naturally dry slightly sooner)
     const stretchLen =
       (140 + Math.pow(oilLoad, 1.85) * 2600) * clamp(radius / 12, 0.65, 2.4);
     const minLoadFloor = 0.06 + mixStrength * 0.22;
@@ -996,7 +1226,6 @@ export class InfiniteCanvasEngine {
     avgB = Math.round(avgB / count);
     avgLoad = clamp(avgLoad / count, 0, 1);
 
-    // 3) 3-Layer Continuous Creamy Ribbon Rendering
     const pad = Math.max(radius, oil.prevRadius) * 1.38 + 3;
     const minX = Math.min(oil.prevCenterX, x) - pad;
     const maxX = Math.max(oil.prevCenterX, x) + pad;
@@ -1008,11 +1237,11 @@ export class InfiniteCanvasEngine {
     const strandBaseWidth = (radius * 2.18) / count;
     const drawSheen = radius >= 3.5;
     const ridgeShift = clamp(radius * 0.045, 0.5, 1.35);
-    // Fixed soft upper-left studio light direction (-0.707, -0.707)
     const hiDx = -0.707 * ridgeShift;
     const hiDy = -0.707 * ridgeShift;
 
     this.drawAcrossTiles(
+      pageId,
       layerId,
       {minX, minY, maxX, maxY},
       activeHistory,
@@ -1021,7 +1250,6 @@ export class InfiniteCanvasEngine {
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
 
-        // Layer A: Soft unified creamy paint body (eliminates gaps between bristles)
         ctx.globalAlpha = clamp(settings.opacity * 0.24 * avgLoad, 0.03, 0.36);
         ctx.strokeStyle = `rgb(${avgR},${avgG},${avgB})`;
         ctx.lineWidth = Math.max(1.4, radius * 1.72 * (0.65 + 0.35 * avgLoad));
@@ -1030,7 +1258,6 @@ export class InfiniteCanvasEngine {
         ctx.lineTo(x, y);
         ctx.stroke();
 
-        // Layer B: Continuous per-bristle wet color ribbons
         for (let i = 0; i < count; i++) {
           const b = bristles[i];
           const np = nextPositions[i];
@@ -1057,7 +1284,6 @@ export class InfiniteCanvasEngine {
           ctx.stroke();
         }
 
-        // Layer C: Whisper-soft directional impasto ridge highlight & trough shadow
         if (drawSheen) {
           for (let i = 0; i < count; i++) {
             const b = bristles[i];
@@ -1068,7 +1294,6 @@ export class InfiniteCanvasEngine {
               strandBaseWidth * b.widthFactor * 0.34
             );
 
-            // Soft shadow trough opposite the light
             ctx.globalAlpha = clamp(
               settings.opacity * 0.042 * b.load * b.ridgeWeight,
               0.008,
@@ -1081,7 +1306,6 @@ export class InfiniteCanvasEngine {
             ctx.lineTo(np.x - hiDx, np.y - hiDy);
             ctx.stroke();
 
-            // Soft lit paint ridge toward upper-left light
             ctx.globalAlpha = clamp(
               settings.opacity * 0.065 * b.load * b.ridgeWeight,
               0.01,
@@ -1098,7 +1322,6 @@ export class InfiniteCanvasEngine {
       }
     );
 
-    // Advance bristle & center history coordinates
     for (let i = 0; i < count; i++) {
       bristles[i].prevX = nextPositions[i].x;
       bristles[i].prevY = nextPositions[i].y;
@@ -1108,35 +1331,40 @@ export class InfiniteCanvasEngine {
     oil.prevRadius = radius;
   }
 
-  /**
-   * Samples exact color at a world coordinate directly from sparse tiles.
-   * - 'all': Composites all visible fixed layers over the board's backgroundColor.
-   * - 'active': Samples only the active layer; returns null on transparent pixels.
-   */
   public pickColorAt(
+    pageId: string,
+    slotOffsetX: number,
     worldPos: Point2D,
     source: EyedropperSource,
     activeLayerId: LayerId,
     layers: LayerConfig[],
     backgroundColor = '#FFFFFF'
   ): string | null {
+    const localPos = shiftPoint(worldPos, -slotOffsetX);
+    if (
+      localPos.x < 0 ||
+      localPos.x >= PAGE_WIDTH ||
+      localPos.y < 0 ||
+      localPos.y >= PAGE_HEIGHT
+    ) {
+      return null;
+    }
+
     if (source === 'active') {
       const activeLayer = layers.find((l) => l.id === activeLayerId);
       if (!activeLayer || !activeLayer.visible || activeLayer.opacity <= 0) {
         return null;
       }
       const sampled = this.sampleLayerPixel(
+        pageId,
         activeLayerId,
-        worldPos.x,
-        worldPos.y
+        localPos.x,
+        localPos.y
       );
-      if (!sampled || sampled.a === 0) {
-        return null;
-      }
+      if (!sampled || sampled.a === 0) return null;
       return rgbToHex(sampled.r, sampled.g, sampled.b);
     }
 
-    // All visible layers composited over the board's current paper background color
     const bg = hexToRgb(backgroundColor);
     let outR = bg.r;
     let outG = bg.g;
@@ -1144,7 +1372,12 @@ export class InfiniteCanvasEngine {
 
     for (const layer of layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
-      const sampled = this.sampleLayerPixel(layer.id, worldPos.x, worldPos.y);
+      const sampled = this.sampleLayerPixel(
+        pageId,
+        layer.id,
+        localPos.x,
+        localPos.y
+      );
       if (!sampled || sampled.a === 0) continue;
       const effA = clamp((sampled.a / 255) * layer.opacity, 0, 1);
       outR = sampled.r * effA + outR * (1 - effA);
@@ -1169,19 +1402,27 @@ export class InfiniteCanvasEngine {
     ctx.clip();
   }
 
-  public setSelectionMask(region: SelectionRegion | null): void {
-    this.selectionMask = region;
+  public setSelectionMask(
+    pageId: string | null,
+    slotOffsetX: number,
+    worldRegion: SelectionRegion | null
+  ): void {
+    if (!pageId || !worldRegion) {
+      this.selectionMask = null;
+      return;
+    }
+    this.selectionMask = {
+      pageId,
+      slotOffsetX,
+      worldRegion,
+      localRegion: shiftRegion(worldRegion, -slotOffsetX),
+    };
   }
 
   public hasFloatingTransform(): boolean {
     return this.floatingTransform !== null;
   }
 
-  /**
-   * Acquires and reuses an offscreen scratch canvas sized to hold at least
-   * reqW x reqH pixels without reallocating every frame. Shrinks back down
-   * when drastically oversized to keep mobile GPU memory usage low.
-   */
   private acquireStitchCanvas(
     reqW: number,
     reqH: number
@@ -1209,17 +1450,6 @@ export class InfiniteCanvasEngine {
     return this.stitchCanvas;
   }
 
-  /**
-   * Composites all visible tiles of a tile map onto `ctx` without 512px
-   * tile-boundary seams or semi-transparent double-blending.
-   *
-   * - 0 visible tiles: no-op
-   * - 1 visible tile: fast direct draw
-   * - 2+ visible tiles: stitches tiles at exact integer grid coordinates
-   *   (zero rotation, zero subpixel offset, power-of-2 integer tile step)
-   *   onto a reusable scratch canvas, then blits once under the active
-   *   camera/scale/rotation/opacity transform.
-   */
   private drawTileMapSeamless(
     ctx: CanvasRenderingContext2D,
     tileMap: Map<string, HTMLCanvasElement> | null | undefined,
@@ -1231,7 +1461,10 @@ export class InfiniteCanvasEngine {
   ): void {
     if (!tileMap || tileMap.size === 0) return;
 
-    const {minTx, maxTx, minTy, maxTy} = range;
+    const minTx = Math.max(0, range.minTx);
+    const maxTx = Math.min(PAGE_TILE_COLS - 1, range.maxTx);
+    const minTy = Math.max(0, range.minTy);
+    const maxTy = Math.min(PAGE_TILE_ROWS - 1, range.maxTy);
     if (minTx > maxTx || minTy > maxTy) return;
 
     const visibleTiles: Array<{tx: number; ty: number; tile: HTMLCanvasElement}> =
@@ -1241,34 +1474,18 @@ export class InfiniteCanvasEngine {
     let usedMinTy = Infinity;
     let usedMaxTy = -Infinity;
 
-    const rangeCells = (maxTx - minTx + 1) * (maxTy - minTy + 1);
-    if (tileMap.size <= rangeCells) {
-      for (const [key, tile] of tileMap.entries()) {
-        const {tx, ty} = parseTileLocalKey(key);
-        if (tx < minTx || tx > maxTx || ty < minTy || ty > maxTy) continue;
-        visibleTiles.push({tx, ty, tile});
-        if (tx < usedMinTx) usedMinTx = tx;
-        if (tx > usedMaxTx) usedMaxTx = tx;
-        if (ty < usedMinTy) usedMinTy = ty;
-        if (ty > usedMaxTy) usedMaxTy = ty;
-      }
-    } else {
-      for (let ty = minTy; ty <= maxTy; ty++) {
-        for (let tx = minTx; tx <= maxTx; tx++) {
-          const tile = tileMap.get(tileLocalKey(tx, ty));
-          if (!tile) continue;
-          visibleTiles.push({tx, ty, tile});
-          if (tx < usedMinTx) usedMinTx = tx;
-          if (tx > usedMaxTx) usedMaxTx = tx;
-          if (ty < usedMinTy) usedMinTy = ty;
-          if (ty > usedMaxTy) usedMaxTy = ty;
-        }
-      }
+    for (const [key, tile] of tileMap.entries()) {
+      const {tx, ty} = parseTileLocalKey(key);
+      if (tx < minTx || tx > maxTx || ty < minTy || ty > maxTy) continue;
+      visibleTiles.push({tx, ty, tile});
+      if (tx < usedMinTx) usedMinTx = tx;
+      if (tx > usedMaxTx) usedMaxTx = tx;
+      if (ty < usedMinTy) usedMinTy = ty;
+      if (ty > usedMaxTy) usedMaxTy = ty;
     }
 
     if (visibleTiles.length === 0) return;
 
-    // Fast path: a single visible tile has no internal seams
     if (visibleTiles.length === 1) {
       const only = visibleTiles[0];
       ctx.drawImage(only.tile, only.tx * TILE_SIZE, only.ty * TILE_SIZE);
@@ -1280,8 +1497,6 @@ export class InfiniteCanvasEngine {
     const maxStitchDim = options?.maxStitchDim ?? 2560;
     const desiredScreenScale = options?.desiredScreenScale;
 
-    // Pick exact power-of-2 integer divisor (1, 2, 4, 8, 16, 32) so tileStep is
-    // always an integer (512, 256, 128, 64, 32, 16) with zero subpixel gaps.
     let div = 1;
     while (
       div < 32 &&
@@ -1308,7 +1523,6 @@ export class InfiniteCanvasEngine {
     const stitchCtx = stitchCanvas?.getContext('2d');
 
     if (!stitchCanvas || !stitchCtx) {
-      // Safe fallback if offscreen context is unavailable
       for (const item of visibleTiles) {
         ctx.drawImage(item.tile, item.tx * TILE_SIZE, item.ty * TILE_SIZE);
       }
@@ -1318,7 +1532,6 @@ export class InfiniteCanvasEngine {
     stitchCtx.setTransform(1, 0, 0, 1, 0, 0);
     stitchCtx.globalAlpha = 1;
     stitchCtx.globalCompositeOperation = 'source-over';
-    // Clear full backing buffer so pooled areas outside stitchW x stitchH never bleed
     stitchCtx.clearRect(0, 0, stitchCanvas.width, stitchCanvas.height);
 
     if (div === 1) {
@@ -1361,23 +1574,42 @@ export class InfiniteCanvasEngine {
     );
   }
 
+  /**
+   * Draws across tiles strictly bounded to the page's [0..PAGE_TILE_COLS-1, 0..PAGE_TILE_ROWS-1] grid
+   * so strokes, fills, and transforms automatically clip cleanly to [0, 0, 1536, 2048].
+   */
   private drawAcrossTiles(
+    pageId: string,
     layerId: LayerId,
-    bounds: {minX: number; minY: number; maxX: number; maxY: number},
+    localBounds: WorldBounds,
     historyEntry: HistoryEntry | null,
     targetMap: Map<string, HTMLCanvasElement> | null,
     drawFn: (ctx: CanvasRenderingContext2D) => void,
     ignoreSelectionMask = false
   ): void {
-    const activeMask = ignoreSelectionMask ? null : this.selectionMask;
-    if (activeMask && !boundsIntersect(bounds, activeMask.bounds)) {
+    const activeMask =
+      !ignoreSelectionMask &&
+      this.selectionMask &&
+      this.selectionMask.pageId === pageId
+        ? this.selectionMask.localRegion
+        : null;
+
+    if (activeMask && !boundsIntersect(localBounds, activeMask.bounds)) {
       return;
     }
 
-    const minTx = Math.floor(bounds.minX / TILE_SIZE);
-    const maxTx = Math.floor(bounds.maxX / TILE_SIZE);
-    const minTy = Math.floor(bounds.minY / TILE_SIZE);
-    const maxTy = Math.floor(bounds.maxY / TILE_SIZE);
+    const minTx = Math.max(0, Math.floor(localBounds.minX / TILE_SIZE));
+    const maxTx = Math.min(
+      PAGE_TILE_COLS - 1,
+      Math.floor(localBounds.maxX / TILE_SIZE)
+    );
+    const minTy = Math.max(0, Math.floor(localBounds.minY / TILE_SIZE));
+    const maxTy = Math.min(
+      PAGE_TILE_ROWS - 1,
+      Math.floor(localBounds.maxY / TILE_SIZE)
+    );
+
+    if (minTx > maxTx || minTy > maxTy) return;
 
     for (let ty = minTy; ty <= maxTy; ty++) {
       for (let tx = minTx; tx <= maxTx; tx++) {
@@ -1404,9 +1636,9 @@ export class InfiniteCanvasEngine {
           tile = existing;
         } else {
           if (historyEntry) {
-            this.snapshotTileForHistory(historyEntry, layerId, tx, ty);
+            this.snapshotTileForHistory(historyEntry, pageId, layerId, tx, ty);
           }
-          tile = this.getOrCreateTile(layerId, tx, ty);
+          tile = this.getOrCreateTile(pageId, layerId, tx, ty);
         }
 
         const ctx = tile.getContext('2d', {willReadFrequently: true});
@@ -1440,6 +1672,8 @@ export class InfiniteCanvasEngine {
   }
 
   public beginStroke(
+    pageId: string,
+    slotOffsetX: number,
     layerId: LayerId,
     tool: ToolType,
     settings: BrushSettings,
@@ -1458,6 +1692,7 @@ export class InfiniteCanvasEngine {
     }
     this.invalidateCompositeCache();
 
+    const localPos = shiftPoint(worldPos, -slotOffsetX);
     const globalPressure =
       options?.globalPressure ?? createDefaultGlobalPressureSettings();
     const hasRealPressure = options?.hasRealPressure ?? false;
@@ -1501,7 +1736,13 @@ export class InfiniteCanvasEngine {
     const oilInitialRadius = Math.max(1.1, initialRadius);
     const oilState =
       tool === 'oil'
-        ? this.createOilStrokeState(layerId, settings, worldPos, oilInitialRadius)
+        ? this.createOilStrokeState(
+            pageId,
+            layerId,
+            settings,
+            localPos,
+            oilInitialRadius
+          )
         : null;
 
     const useInkBuffer =
@@ -1510,6 +1751,8 @@ export class InfiniteCanvasEngine {
       settings.opacity < 0.995;
 
     this.activeStroke = {
+      pageId,
+      slotOffsetX,
       layerId,
       tool,
       settings: {...settings},
@@ -1517,16 +1760,16 @@ export class InfiniteCanvasEngine {
       hasRealPressure,
       zoom,
       stabilizer: new OneEuroPointFilter(
-        worldPos,
+        localPos,
         now,
         settings.smoothing,
         globalPressure.responsePriority
       ),
-      lastRawWorld: {...worldPos},
-      predictedPoints: [],
-      lastWorld: {...worldPos},
-      lastMid: {...worldPos},
-      lastDrawnPoint: {...worldPos},
+      lastRawLocal: {...localPos},
+      predictedPointsLocal: [],
+      lastLocal: {...localPos},
+      lastMidLocal: {...localPos},
+      lastDrawnPoint: {...localPos},
       lastDrawnRadius: initialRadius,
       lastDrawnOpacityFactor: initialDynamics.opacityFactor,
       lastDrawnPencilPreviewAlpha: clamp(
@@ -1548,21 +1791,20 @@ export class InfiniteCanvasEngine {
       oilState,
       watercolorTiles: tool === 'watercolor' ? new Map() : null,
       inkBufferTiles: useInkBuffer ? new Map() : null,
-      activeHistory: {tiles: new Map()},
+      activeHistory: {pageId, tiles: new Map()},
     };
 
-    // Render initial contact dab
     if (tool === 'oil') {
       this.renderOilInitialTouch(
         this.activeStroke,
-        worldPos.x,
-        worldPos.y,
+        localPos.x,
+        localPos.y,
         oilInitialRadius
       );
     } else if (tool === 'pen' && settings.penVariant === 'pencil') {
       const dab = computePencilDabSample({
-        x: worldPos.x,
-        y: worldPos.y,
+        x: localPos.x,
+        y: localPos.y,
         baseRadius: initialRadius,
         stepDist: Math.max(0.6, initialRadius * 0.72),
         curvedPressure,
@@ -1587,12 +1829,13 @@ export class InfiniteCanvasEngine {
       );
       const pad = Math.max(dab.majorR, dab.minorR) + 2;
       this.drawAcrossTiles(
+        pageId,
         layerId,
         {
-          minX: worldPos.x - pad,
-          minY: worldPos.y - pad,
-          maxX: worldPos.x + pad,
-          maxY: worldPos.y + pad,
+          minX: localPos.x - pad,
+          minY: localPos.y - pad,
+          maxX: localPos.x + pad,
+          maxY: localPos.y + pad,
         },
         this.activeStroke.activeHistory,
         null,
@@ -1608,8 +1851,8 @@ export class InfiniteCanvasEngine {
     } else {
       this.stampDab(
         this.activeStroke,
-        worldPos.x,
-        worldPos.y,
+        localPos.x,
+        localPos.y,
         curvedPressure,
         0,
         initialTaper,
@@ -1632,7 +1875,6 @@ export class InfiniteCanvasEngine {
     endTaperMultiplierStart = 1,
     endTaperMultiplierEnd = 1
   ): void {
-    // Accurate 4-chord arc length estimate for the quadratic Bezier curve
     let curveLen = 0;
     let prevX = p0.x;
     let prevY = p0.y;
@@ -1654,7 +1896,6 @@ export class InfiniteCanvasEngine {
     const zoomInv = 1 / Math.max(1, stroke.zoom);
     let stepDist = clamp(baseRadius * 0.24, 0.34 * zoomInv, 2.6);
     if (stroke.tool === 'pen' && stroke.settings.penVariant === 'pencil') {
-      // Calibrated pencil spacing (~3.5-5x overlap) so flow-compensated alpha never quantizes out
       const tiltBoost =
         stroke.settings.pencilTiltEnabled &&
         Math.max(startTiltAmount, endTiltAmount) > 0.05
@@ -1662,7 +1903,6 @@ export class InfiniteCanvasEngine {
           : 1;
       stepDist = clamp(baseRadius * 0.34 * tiltBoost, 0.48 * zoomInv, 3.8);
     } else if (stroke.tool === 'pen' && stroke.settings.penVariant === 'ink') {
-      // Smooth variable-width capsules stay crisp even at wider sub-steps while preserving fine curves
       stepDist = clamp(baseRadius * 0.28, 0.35 * zoomInv, 2.8);
     } else if (stroke.tool === 'eraser') {
       stepDist = clamp(baseRadius * 0.28, 0.45 * zoomInv, 3.2);
@@ -1674,7 +1914,6 @@ export class InfiniteCanvasEngine {
       stepDist = Math.max(1.8, baseRadius * 0.34);
     }
 
-    // Carry over arc-length residual so spacing stays mathematically uniform across pointer intervals
     let distCursor = stepDist - stroke.residualDist;
     if (distCursor < 0) distCursor = 0;
 
@@ -1839,9 +2078,9 @@ export class InfiniteCanvasEngine {
       distCursor += stepDist;
     }
 
-    // Flush batched pencil dabs (1 ctx lock & clip per tile per segment)
     if (pencilBatch && pencilBatch.length > 0 && batchMinX < batchMaxX) {
       this.drawAcrossTiles(
+        stroke.pageId,
         stroke.layerId,
         {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
         stroke.activeHistory,
@@ -1857,11 +2096,11 @@ export class InfiniteCanvasEngine {
       );
     }
 
-    // Flush batched ink / eraser capsules (1 ctx lock & clip per tile per segment)
     if (capsuleBatch && capsuleBatch.length > 0 && batchMinX < batchMaxX) {
       const targetMap = stroke.inkBufferTiles ?? null;
       const historyTarget = targetMap ? null : stroke.activeHistory;
       this.drawAcrossTiles(
+        stroke.pageId,
         stroke.layerId,
         {minX: batchMinX, minY: batchMinY, maxX: batchMaxX, maxY: batchMaxY},
         historyTarget,
@@ -1926,24 +2165,25 @@ export class InfiniteCanvasEngine {
     const stroke = this.activeStroke;
     if (!stroke) return;
 
+    const localPos = shiftPoint(worldPos, -stroke.slotOffsetX);
     const now = options?.timestamp ?? performance.now();
     if (options?.zoom) {
       stroke.zoom = Math.max(0.1, options.zoom);
     }
-    stroke.lastRawWorld = {...worldPos};
-    stroke.predictedPoints = options?.predictedWorldPoints
-      ? options.predictedWorldPoints.map((pt) => ({...pt}))
+    stroke.lastRawLocal = {...localPos};
+    stroke.predictedPointsLocal = options?.predictedWorldPoints
+      ? options.predictedWorldPoints.map((pt) =>
+          shiftPoint(pt, -stroke.slotOffsetX)
+        )
       : [];
 
-    // 1) Velocity-adaptive One-Euro pointer stabilization with real monotonic dt
     const {
-      point: filteredWorld,
+      point: filteredLocal,
       speedScreenPxPerSec,
       dtSec,
-    } = stroke.stabilizer.filter(worldPos, now, stroke.zoom);
+    } = stroke.stabilizer.filter(localPos, now, stroke.zoom);
     stroke.lastSpeedScreenPxPerSec = speedScreenPxPerSec;
 
-    // 2) Frame-rate-independent exponential pressure smoothing (60Hz–300Hz invariant)
     const isLowLatency = stroke.globalPressure.responsePriority === 'low-latency';
     let curvedPressure = stroke.lastPressure;
     if (stroke.hasRealPressure) {
@@ -1969,7 +2209,6 @@ export class InfiniteCanvasEngine {
       curvedPressure = 0.72;
     }
 
-    // 3) Frame-rate-independent stylus tilt smoothing
     const prevTiltAmount = stroke.lastTiltAmount;
     const prevTiltAzimuth = stroke.lastTiltAzimuth;
     let nextTiltAmount = prevTiltAmount;
@@ -1991,16 +2230,16 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    const p0 = stroke.lastMid;
-    const p1 = stroke.lastWorld;
+    const p0 = stroke.lastMidLocal;
+    const p1 = stroke.lastLocal;
     const p2 = {
-      x: (p1.x + filteredWorld.x) * 0.5,
-      y: (p1.y + filteredWorld.y) * 0.5,
+      x: (p1.x + filteredLocal.x) * 0.5,
+      y: (p1.y + filteredLocal.y) * 0.5,
     };
 
     const moveFromLast = Math.hypot(
-      filteredWorld.x - p1.x,
-      filteredWorld.y - p1.y
+      filteredLocal.x - p1.x,
+      filteredLocal.y - p1.y
     );
     const minMove = Math.min(0.2, 0.28 / Math.max(1, stroke.zoom));
     if (moveFromLast < minMove) {
@@ -2026,8 +2265,8 @@ export class InfiniteCanvasEngine {
       1
     );
 
-    stroke.lastMid = p2;
-    stroke.lastWorld = {...filteredWorld};
+    stroke.lastMidLocal = p2;
+    stroke.lastLocal = {...filteredLocal};
     stroke.lastPressure = curvedPressure;
     stroke.lastTiltAmount = nextTiltAmount;
     stroke.lastTiltAzimuth = nextTiltAzimuth;
@@ -2043,7 +2282,7 @@ export class InfiniteCanvasEngine {
     taperFactor = 1,
     isInitialTouch = false
   ): void {
-    const {tool, settings, layerId, activeHistory} = stroke;
+    const {tool, settings, pageId, layerId, activeHistory} = stroke;
     const {sizeFactor, opacityFactor} = computeStrokeDynamicsFactors({
       curvedPressure,
       hasRealPressure: stroke.hasRealPressure,
@@ -2069,6 +2308,7 @@ export class InfiniteCanvasEngine {
       const effAlpha = clamp(settings.opacity * opacityFactor, 0.05, 1);
 
       this.drawAcrossTiles(
+        pageId,
         layerId,
         {minX, minY, maxX, maxY},
         activeHistory,
@@ -2099,9 +2339,9 @@ export class InfiniteCanvasEngine {
         const maxY = Math.max(prevY + prevR, y + radius) + 1.5;
 
         if (stroke.inkBufferTiles) {
-          // Semi-transparent ink accumulates smoothly into a stroke tile buffer to avoid beaded overlaps
           const bufAlpha = clamp(opacityFactor, 0.08, 1);
           this.drawAcrossTiles(
+            pageId,
             layerId,
             {minX, minY, maxX, maxY},
             null,
@@ -2129,6 +2369,7 @@ export class InfiniteCanvasEngine {
         } else {
           const effAlpha = clamp(settings.opacity * opacityFactor, 0.05, 1);
           this.drawAcrossTiles(
+            pageId,
             layerId,
             {minX, minY, maxX, maxY},
             activeHistory,
@@ -2162,11 +2403,11 @@ export class InfiniteCanvasEngine {
     }
 
     if (tool === 'watercolor' && stroke.watercolorTiles) {
-      // Accumulate smoothly on temporary stroke buffer to avoid ugly dot overlaps
       const softR = radius * 1.18;
       const rgb = hexToRgb(settings.color);
       const wcScale = clamp(opacityFactor, 0.15, 1);
       this.drawAcrossTiles(
+        pageId,
         layerId,
         {
           minX: x - softR - 2,
@@ -2210,10 +2451,6 @@ export class InfiniteCanvasEngine {
       return;
     }
 
-    if (tool === 'oil') {
-      return;
-    }
-
     if (tool === 'spray') {
       const sprayRadius = Math.max(4, radius * 1.45);
       const particleCount = Math.round(
@@ -2240,6 +2477,7 @@ export class InfiniteCanvasEngine {
       }
 
       this.drawAcrossTiles(
+        pageId,
         layerId,
         {minX: x - pad, minY: y - pad, maxX: x + pad, maxY: y + pad},
         activeHistory,
@@ -2263,22 +2501,18 @@ export class InfiniteCanvasEngine {
   public endStroke(): void {
     const stroke = this.activeStroke;
     if (!stroke) return;
-    // Clear activeStroke up front so re-entrant or duplicate calls are strictly idempotent
     this.activeStroke = null;
+    stroke.predictedPointsLocal = [];
 
-    stroke.predictedPoints = [];
-
-    // Flush remaining un-drawn Bezier tail with natural end taper (抜き) so strokes never clip short
     if (stroke.hasMoved) {
-      const p0 = stroke.lastMid;
-      const p1 = stroke.lastWorld;
-      let targetEnd = stroke.lastRawWorld;
+      const p0 = stroke.lastMidLocal;
+      const p1 = stroke.lastLocal;
+      let targetEnd = stroke.lastRawLocal;
 
       const tailDist = Math.hypot(targetEnd.x - p0.x, targetEnd.y - p0.y);
       const taperOn =
         stroke.settings.taperEnabled && stroke.settings.taperStrength > 0.01;
 
-      // On fast flicks with taper enabled, add a crisp micro-flick tail along the exit vector
       if (
         taperOn &&
         stroke.lastSpeedScreenPxPerSec > 260 &&
@@ -2309,7 +2543,9 @@ export class InfiniteCanvasEngine {
         this.renderQuadraticStrokeSegment(
           stroke,
           p0,
-          tailDist > 0.5 ? p1 : {x: (p0.x + targetEnd.x) * 0.5, y: (p0.y + targetEnd.y) * 0.5},
+          tailDist > 0.5
+            ? p1
+            : {x: (p0.x + targetEnd.x) * 0.5, y: (p0.y + targetEnd.y) * 0.5},
           targetEnd,
           stroke.lastPressure,
           endPressure,
@@ -2323,17 +2559,22 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    // Commit temporary semi-transparent ink stroke tiles onto actual layer tiles once
     if (stroke.inkBufferTiles) {
       for (const [lKey, iTile] of stroke.inkBufferTiles.entries()) {
         const {tx, ty} = parseTileLocalKey(lKey);
         this.snapshotTileForHistory(
           stroke.activeHistory,
+          stroke.pageId,
           stroke.layerId,
           tx,
           ty
         );
-        const destTile = this.getOrCreateTile(stroke.layerId, tx, ty);
+        const destTile = this.getOrCreateTile(
+          stroke.pageId,
+          stroke.layerId,
+          tx,
+          ty
+        );
         const ctx = destTile.getContext('2d', {willReadFrequently: true});
         if (ctx) {
           ctx.save();
@@ -2345,17 +2586,22 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    // Commit temporary watercolor stroke tiles onto actual layer tiles once
     if (stroke.tool === 'watercolor' && stroke.watercolorTiles) {
       for (const [lKey, wTile] of stroke.watercolorTiles.entries()) {
         const {tx, ty} = parseTileLocalKey(lKey);
         this.snapshotTileForHistory(
           stroke.activeHistory,
+          stroke.pageId,
           stroke.layerId,
           tx,
           ty
         );
-        const destTile = this.getOrCreateTile(stroke.layerId, tx, ty);
+        const destTile = this.getOrCreateTile(
+          stroke.pageId,
+          stroke.layerId,
+          tx,
+          ty
+        );
         const ctx = destTile.getContext('2d', {willReadFrequently: true});
         if (ctx) {
           ctx.save();
@@ -2379,10 +2625,9 @@ export class InfiniteCanvasEngine {
     this.invalidateCompositeCache();
   }
 
-  /**
-   * Polygon fill (used for Rect Fill, Lasso Fill, and Viewport All Fill).
-   */
   public fillPolygon(
+    pageId: string,
+    slotOffsetX: number,
     layerId: LayerId,
     worldPoints: Point2D[],
     color: string,
@@ -2392,11 +2637,13 @@ export class InfiniteCanvasEngine {
       this.endStroke();
     }
     if (worldPoints.length < 3) return;
-    const bounds = getBoundsOfPoints(worldPoints);
+    const localPoints = worldPoints.map((p) => shiftPoint(p, -slotOffsetX));
+    const bounds = getBoundsOfPoints(localPoints);
     const pad = 2;
-    const entry: HistoryEntry = {tiles: new Map()};
+    const entry: HistoryEntry = {pageId, tiles: new Map()};
 
     this.drawAcrossTiles(
+      pageId,
       layerId,
       {
         minX: bounds.minX - pad,
@@ -2410,9 +2657,9 @@ export class InfiniteCanvasEngine {
         ctx.globalAlpha = clamp(opacity, 0.05, 1);
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.moveTo(worldPoints[0].x, worldPoints[0].y);
-        for (let i = 1; i < worldPoints.length; i++) {
-          ctx.lineTo(worldPoints[i].x, worldPoints[i].y);
+        ctx.moveTo(localPoints[0].x, localPoints[0].y);
+        for (let i = 1; i < localPoints.length; i++) {
+          ctx.lineTo(localPoints[i].x, localPoints[i].y);
         }
         ctx.closePath();
         ctx.fill();
@@ -2422,29 +2669,51 @@ export class InfiniteCanvasEngine {
     this.finalizeHistoryEntry(entry);
   }
 
-  /**
-   * Fill inside an active selection polygon on the active layer (single Undo step).
-   */
-  public fillSelection(
+  public fillEntirePage(
+    pageId: string,
     layerId: LayerId,
-    region: SelectionRegion,
+    color: string,
+    opacity: number
+  ): void {
+    this.fillPolygon(
+      pageId,
+      0,
+      layerId,
+      [
+        {x: 0, y: 0},
+        {x: PAGE_WIDTH, y: 0},
+        {x: PAGE_WIDTH, y: PAGE_HEIGHT},
+        {x: 0, y: PAGE_HEIGHT},
+      ],
+      color,
+      opacity
+    );
+  }
+
+  public fillSelection(
+    pageId: string,
+    slotOffsetX: number,
+    layerId: LayerId,
+    worldRegion: SelectionRegion,
     color: string,
     opacity: number
   ): void {
     if (this.activeStroke) {
       this.endStroke();
     }
-    if (region.worldPoints.length < 3) return;
+    const localRegion = shiftRegion(worldRegion, -slotOffsetX);
+    if (localRegion.worldPoints.length < 3) return;
     const pad = 2;
-    const entry: HistoryEntry = {tiles: new Map()};
+    const entry: HistoryEntry = {pageId, tiles: new Map()};
 
     this.drawAcrossTiles(
+      pageId,
       layerId,
       {
-        minX: region.bounds.minX - pad,
-        minY: region.bounds.minY - pad,
-        maxX: region.bounds.maxX + pad,
-        maxY: region.bounds.maxY + pad,
+        minX: localRegion.bounds.minX - pad,
+        minY: localRegion.bounds.minY - pad,
+        maxX: localRegion.bounds.maxX + pad,
+        maxY: localRegion.bounds.maxY + pad,
       },
       entry,
       null,
@@ -2452,9 +2721,12 @@ export class InfiniteCanvasEngine {
         ctx.globalAlpha = clamp(opacity, 0.05, 1);
         ctx.fillStyle = color;
         ctx.beginPath();
-        ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
-        for (let i = 1; i < region.worldPoints.length; i++) {
-          ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+        ctx.moveTo(localRegion.worldPoints[0].x, localRegion.worldPoints[0].y);
+        for (let i = 1; i < localRegion.worldPoints.length; i++) {
+          ctx.lineTo(
+            localRegion.worldPoints[i].x,
+            localRegion.worldPoints[i].y
+          );
         }
         ctx.closePath();
         ctx.fill();
@@ -2465,18 +2737,17 @@ export class InfiniteCanvasEngine {
     this.finalizeHistoryEntry(entry);
   }
 
-  /**
-   * Clear (erase to transparent) pixels inside an active selection polygon
-   * across one or more target layers in a single atomic Undo step.
-   */
   public clearSelection(
+    pageId: string,
+    slotOffsetX: number,
     targetLayers: LayerId | readonly LayerId[],
-    region: SelectionRegion
+    worldRegion: SelectionRegion
   ): number {
     if (this.activeStroke) {
       this.endStroke();
     }
-    if (region.worldPoints.length < 3) return 0;
+    const localRegion = shiftRegion(worldRegion, -slotOffsetX);
+    if (localRegion.worldPoints.length < 3) return 0;
     const layerIds = Array.from(
       new Set(Array.isArray(targetLayers) ? targetLayers : [targetLayers])
     );
@@ -2484,22 +2755,31 @@ export class InfiniteCanvasEngine {
 
     const pad = 2;
     const clearBounds: WorldBounds = {
-      minX: region.bounds.minX - pad,
-      minY: region.bounds.minY - pad,
-      maxX: region.bounds.maxX + pad,
-      maxY: region.bounds.maxY + pad,
+      minX: localRegion.bounds.minX - pad,
+      minY: localRegion.bounds.minY - pad,
+      maxX: localRegion.bounds.maxX + pad,
+      maxY: localRegion.bounds.maxY + pad,
     };
     const tileRange = getTileRangeForBounds(clearBounds);
-    const entry: HistoryEntry = {tiles: new Map()};
+    const entry: HistoryEntry = {pageId, tiles: new Map()};
     let touchedLayers = 0;
 
     for (const layerId of layerIds) {
-      const layerMap = this.layerTiles.get(layerId);
+      const layerMap = this.pageTiles.get(pageId)?.get(layerId);
       if (!layerMap || layerMap.size === 0) continue;
 
       let hasIntersectingTile = false;
-      for (let ty = tileRange.minTy; ty <= tileRange.maxTy && !hasIntersectingTile; ty++) {
-        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+      for (
+        let ty = Math.max(0, tileRange.minTy);
+        ty <= Math.min(PAGE_TILE_ROWS - 1, tileRange.maxTy) &&
+        !hasIntersectingTile;
+        ty++
+      ) {
+        for (
+          let tx = Math.max(0, tileRange.minTx);
+          tx <= Math.min(PAGE_TILE_COLS - 1, tileRange.maxTx);
+          tx++
+        ) {
           if (layerMap.has(tileLocalKey(tx, ty))) {
             hasIntersectingTile = true;
             break;
@@ -2510,6 +2790,7 @@ export class InfiniteCanvasEngine {
 
       touchedLayers++;
       this.drawAcrossTiles(
+        pageId,
         layerId,
         clearBounds,
         entry,
@@ -2518,9 +2799,15 @@ export class InfiniteCanvasEngine {
           ctx.globalCompositeOperation = 'destination-out';
           ctx.fillStyle = '#000000';
           ctx.beginPath();
-          ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
-          for (let i = 1; i < region.worldPoints.length; i++) {
-            ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+          ctx.moveTo(
+            localRegion.worldPoints[0].x,
+            localRegion.worldPoints[0].y
+          );
+          for (let i = 1; i < localRegion.worldPoints.length; i++) {
+            ctx.lineTo(
+              localRegion.worldPoints[i].x,
+              localRegion.worldPoints[i].y
+            );
           }
           ctx.closePath();
           ctx.fill();
@@ -2533,15 +2820,11 @@ export class InfiniteCanvasEngine {
     return touchedLayers;
   }
 
-  /**
-   * Lift pixels inside selection across one or more target layers into
-   * independent per-layer offscreen non-destructive transform buffers.
-   * In 'move' mode, original pixels inside the selection are cut on each affected layer;
-   * in 'duplicate' mode, original pixels remain intact. All layers share 1 atomic Undo step.
-   */
   public beginSelectionTransform(
+    pageId: string,
+    slotOffsetX: number,
     targetLayers: LayerId | readonly LayerId[],
-    region: SelectionRegion,
+    worldRegion: SelectionRegion,
     mode: 'move' | 'duplicate',
     initialOffset?: Point2D
   ): {
@@ -2554,7 +2837,8 @@ export class InfiniteCanvasEngine {
     if (this.activeStroke) {
       this.endStroke();
     }
-    if (region.worldPoints.length < 3) return null;
+    const localRegion = shiftRegion(worldRegion, -slotOffsetX);
+    if (localRegion.worldPoints.length < 3) return null;
     const layerIds = Array.from(
       new Set(Array.isArray(targetLayers) ? targetLayers : [targetLayers])
     );
@@ -2564,33 +2848,42 @@ export class InfiniteCanvasEngine {
       this.commitSelectionTransform();
     }
 
-    const sourceBounds: WorldBounds = {
-      minX: Math.floor(region.bounds.minX),
-      minY: Math.floor(region.bounds.minY),
-      maxX: Math.ceil(region.bounds.maxX),
-      maxY: Math.ceil(region.bounds.maxY),
+    const sourceBoundsLocal: WorldBounds = {
+      minX: Math.floor(localRegion.bounds.minX),
+      minY: Math.floor(localRegion.bounds.minY),
+      maxX: Math.ceil(localRegion.bounds.maxX),
+      maxY: Math.ceil(localRegion.bounds.maxY),
     };
-    const worldW = Math.max(1, sourceBounds.maxX - sourceBounds.minX);
-    const worldH = Math.max(1, sourceBounds.maxY - sourceBounds.minY);
+    const worldW = Math.max(1, sourceBoundsLocal.maxX - sourceBoundsLocal.minX);
+    const worldH = Math.max(1, sourceBoundsLocal.maxY - sourceBoundsLocal.minY);
 
     const maxDim = 2400;
     const scale = Math.min(1, maxDim / Math.max(worldW, worldH));
     const bufW = Math.max(1, Math.round(worldW * scale));
     const bufH = Math.max(1, Math.round(worldH * scale));
 
-    const tileRange = getTileRangeForBounds(sourceBounds);
+    const tileRange = getTileRangeForBounds(sourceBoundsLocal);
     const entries = new Map<LayerId, FloatingTransformLayerEntry>();
-    const historyEntry: HistoryEntry = {tiles: new Map()};
+    const historyEntry: HistoryEntry = {pageId, tiles: new Map()};
     const pad = 2;
     let hasAnyPixels = false;
 
     for (const layerId of layerIds) {
-      const layerMap = this.layerTiles.get(layerId);
+      const layerMap = this.pageTiles.get(pageId)?.get(layerId);
       if (!layerMap || layerMap.size === 0) continue;
 
       let hasIntersectingTile = false;
-      for (let ty = tileRange.minTy; ty <= tileRange.maxTy && !hasIntersectingTile; ty++) {
-        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+      for (
+        let ty = Math.max(0, tileRange.minTy);
+        ty <= Math.min(PAGE_TILE_ROWS - 1, tileRange.maxTy) &&
+        !hasIntersectingTile;
+        ty++
+      ) {
+        for (
+          let tx = Math.max(0, tileRange.minTx);
+          tx <= Math.min(PAGE_TILE_COLS - 1, tileRange.maxTx);
+          tx++
+        ) {
           if (layerMap.has(tileLocalKey(tx, ty))) {
             hasIntersectingTile = true;
             break;
@@ -2607,8 +2900,8 @@ export class InfiniteCanvasEngine {
 
       sCtx.save();
       sCtx.scale(scale, scale);
-      sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
-      this.applyPolygonClip(sCtx, region.worldPoints);
+      sCtx.translate(-sourceBoundsLocal.minX, -sourceBoundsLocal.minY);
+      this.applyPolygonClip(sCtx, localRegion.worldPoints);
       this.drawTileMapSeamless(sCtx, layerMap, tileRange, {
         maxStitchDim: 3072,
         desiredScreenScale: scale,
@@ -2623,12 +2916,13 @@ export class InfiniteCanvasEngine {
 
       if (mode === 'move') {
         this.drawAcrossTiles(
+          pageId,
           layerId,
           {
-            minX: sourceBounds.minX - pad,
-            minY: sourceBounds.minY - pad,
-            maxX: sourceBounds.maxX + pad,
-            maxY: sourceBounds.maxY + pad,
+            minX: sourceBoundsLocal.minX - pad,
+            minY: sourceBoundsLocal.minY - pad,
+            maxX: sourceBoundsLocal.maxX + pad,
+            maxY: sourceBoundsLocal.maxY + pad,
           },
           historyEntry,
           null,
@@ -2636,9 +2930,15 @@ export class InfiniteCanvasEngine {
             ctx.globalCompositeOperation = 'destination-out';
             ctx.fillStyle = '#000000';
             ctx.beginPath();
-            ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
-            for (let i = 1; i < region.worldPoints.length; i++) {
-              ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+            ctx.moveTo(
+              localRegion.worldPoints[0].x,
+              localRegion.worldPoints[0].y
+            );
+            for (let i = 1; i < localRegion.worldPoints.length; i++) {
+              ctx.lineTo(
+                localRegion.worldPoints[i].x,
+                localRegion.worldPoints[i].y
+              );
             }
             ctx.closePath();
             ctx.fill();
@@ -2648,48 +2948,48 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    const originCenter = getBoundsCenter(sourceBounds);
-    const transform = createIdentityTransform(sourceBounds);
+    const originCenterLocal = getBoundsCenter(sourceBoundsLocal);
+    const transformLocal = createIdentityTransform(sourceBoundsLocal);
     if (initialOffset) {
-      transform.centerX += initialOffset.x;
-      transform.centerY += initialOffset.y;
+      transformLocal.centerX += initialOffset.x;
+      transformLocal.centerY += initialOffset.y;
     }
 
     this.floatingTransform = {
+      pageId,
+      slotOffsetX,
       layerIds,
       entries,
       mode,
-      sourceBounds,
-      originCenter,
-      baseRegion: region,
-      previousSelectionMask: region,
-      transform,
+      sourceBoundsLocal,
+      originCenterLocal,
+      baseRegionLocal: localRegion,
+      previousSelectionMask: this.selectionMask,
+      transformLocal,
       historyEntry,
     };
+    this.invalidateCompositeCache();
 
     return {
       layerIds,
-      sourceBounds,
-      originCenter,
-      transform: {...transform},
+      sourceBounds: shiftBounds(sourceBoundsLocal, slotOffsetX),
+      originCenter: shiftPoint(originCenterLocal, slotOffsetX),
+      transform: shiftTransform(transformLocal, slotOffsetX),
       hasAnyPixels,
     };
   }
 
-  /**
-   * Captures selection pixels across one or more target layers flattened in
-   * ascending z-order (honoring layer opacity) into an in-memory clipboard buffer.
-   * In 'cut' mode, erases captured selection pixels across all touched target layers
-   * as 1 atomic Undo step. Returns null if no visible pixels exist in the selection.
-   */
   public extractSelectionClipboard(
+    pageId: string,
+    slotOffsetX: number,
     targetLayers: readonly LayerId[],
     layers: readonly LayerConfig[],
-    region: SelectionRegion,
-    boardId: string,
+    worldRegion: SelectionRegion,
+    notebookId: string,
     mode: 'copy' | 'cut'
   ): ClipboardSelectionData | null {
-    if (region.worldPoints.length < 3 || targetLayers.length === 0) {
+    const localRegion = shiftRegion(worldRegion, -slotOffsetX);
+    if (localRegion.worldPoints.length < 3 || targetLayers.length === 0) {
       return null;
     }
 
@@ -2698,10 +2998,10 @@ export class InfiniteCanvasEngine {
     if (orderedLayers.length === 0) return null;
 
     const sourceBounds: WorldBounds = {
-      minX: Math.floor(region.bounds.minX),
-      minY: Math.floor(region.bounds.minY),
-      maxX: Math.ceil(region.bounds.maxX),
-      maxY: Math.ceil(region.bounds.maxY),
+      minX: Math.floor(localRegion.bounds.minX),
+      minY: Math.floor(localRegion.bounds.minY),
+      maxX: Math.ceil(localRegion.bounds.maxX),
+      maxY: Math.ceil(localRegion.bounds.maxY),
     };
     const worldW = Math.max(1, sourceBounds.maxX - sourceBounds.minX);
     const worldH = Math.max(1, sourceBounds.maxY - sourceBounds.minY);
@@ -2723,20 +3023,25 @@ export class InfiniteCanvasEngine {
     sCtx.save();
     sCtx.scale(scale, scale);
     sCtx.translate(-sourceBounds.minX, -sourceBounds.minY);
-    this.applyPolygonClip(sCtx, region.worldPoints);
+    this.applyPolygonClip(sCtx, localRegion.worldPoints);
 
     for (const layer of orderedLayers) {
       if (layer.opacity <= 0) continue;
-      const layerMap = this.layerTiles.get(layer.id);
+      const layerMap = this.pageTiles.get(pageId)?.get(layer.id);
       if (!layerMap || layerMap.size === 0) continue;
 
       let hasIntersectingTile = false;
       for (
-        let ty = tileRange.minTy;
-        ty <= tileRange.maxTy && !hasIntersectingTile;
+        let ty = Math.max(0, tileRange.minTy);
+        ty <= Math.min(PAGE_TILE_ROWS - 1, tileRange.maxTy) &&
+        !hasIntersectingTile;
         ty++
       ) {
-        for (let tx = tileRange.minTx; tx <= tileRange.maxTx; tx++) {
+        for (
+          let tx = Math.max(0, tileRange.minTx);
+          tx <= Math.min(PAGE_TILE_COLS - 1, tileRange.maxTx);
+          tx++
+        ) {
           if (layerMap.has(tileLocalKey(tx, ty))) {
             hasIntersectingTile = true;
             break;
@@ -2768,9 +3073,10 @@ export class InfiniteCanvasEngine {
         maxX: sourceBounds.maxX + pad,
         maxY: sourceBounds.maxY + pad,
       };
-      const entry: HistoryEntry = {tiles: new Map()};
+      const entry: HistoryEntry = {pageId, tiles: new Map()};
       for (const layerId of layersWithTiles) {
         this.drawAcrossTiles(
+          pageId,
           layerId,
           clearBounds,
           entry,
@@ -2779,9 +3085,15 @@ export class InfiniteCanvasEngine {
             ctx.globalCompositeOperation = 'destination-out';
             ctx.fillStyle = '#000000';
             ctx.beginPath();
-            ctx.moveTo(region.worldPoints[0].x, region.worldPoints[0].y);
-            for (let i = 1; i < region.worldPoints.length; i++) {
-              ctx.lineTo(region.worldPoints[i].x, region.worldPoints[i].y);
+            ctx.moveTo(
+              localRegion.worldPoints[0].x,
+              localRegion.worldPoints[0].y
+            );
+            for (let i = 1; i < localRegion.worldPoints.length; i++) {
+              ctx.lineTo(
+                localRegion.worldPoints[i].x,
+                localRegion.worldPoints[i].y
+              );
             }
             ctx.closePath();
             ctx.fill();
@@ -2793,18 +3105,17 @@ export class InfiniteCanvasEngine {
     }
 
     const originCenter = getBoundsCenter(sourceBounds);
-    const clonedRegion: SelectionRegion = {
-      shape: region.shape,
-      worldPoints: region.worldPoints.map((pt) => ({x: pt.x, y: pt.y})),
-      bounds: {...region.bounds},
-    };
-
     return {
       sourceCanvas,
       sourceBounds,
       originCenter,
-      baseRegion: clonedRegion,
-      sourceBoardId: boardId,
+      baseRegion: {
+        shape: localRegion.shape,
+        worldPoints: localRegion.worldPoints.map((pt) => ({x: pt.x, y: pt.y})),
+        bounds: {...localRegion.bounds},
+      },
+      sourceNotebookId: notebookId,
+      sourcePageId: pageId,
       sourceLayerCount: orderedLayers.length,
       wasCut: mode === 'cut',
       previewDataUrl: createClipboardPreviewDataUrl(sourceCanvas),
@@ -2812,12 +3123,9 @@ export class InfiniteCanvasEngine {
     };
   }
 
-  /**
-   * Starts a non-destructive floating transform session from clipboard data
-   * targeting a single user-selected destination layer.
-   * Cancelling leaves all tiles untouched; committing writes to targetLayerId in 1 Undo step.
-   */
   public beginPasteTransform(
+    pageId: string,
+    slotOffsetX: number,
     targetLayerId: LayerId,
     clipboard: ClipboardSelectionData,
     pasteCenterWorld: Point2D
@@ -2825,6 +3133,7 @@ export class InfiniteCanvasEngine {
     layerIds: LayerId[];
     sourceBounds: WorldBounds;
     originCenter: Point2D;
+    baseRegion: SelectionRegion;
     transform: SelectionTransform;
     hasAnyPixels: boolean;
   } | null {
@@ -2832,12 +3141,13 @@ export class InfiniteCanvasEngine {
       this.commitSelectionTransform();
     }
 
+    const pasteCenterLocal = shiftPoint(pasteCenterWorld, -slotOffsetX);
     const previousSelectionMask = this.selectionMask;
-    const sourceBounds: WorldBounds = {...clipboard.sourceBounds};
-    const originCenter: Point2D = {...clipboard.originCenter};
-    const transform = createIdentityTransform(sourceBounds);
-    transform.centerX = pasteCenterWorld.x;
-    transform.centerY = pasteCenterWorld.y;
+    const sourceBoundsLocal: WorldBounds = {...clipboard.sourceBounds};
+    const originCenterLocal: Point2D = {...clipboard.originCenter};
+    const transformLocal = createIdentityTransform(sourceBoundsLocal);
+    transformLocal.centerX = clamp(pasteCenterLocal.x, 80, PAGE_WIDTH - 80);
+    transformLocal.centerY = clamp(pasteCenterLocal.y, 80, PAGE_HEIGHT - 80);
 
     const entries = new Map<LayerId, FloatingTransformLayerEntry>();
     entries.set(targetLayerId, {
@@ -2847,33 +3157,33 @@ export class InfiniteCanvasEngine {
     });
 
     this.floatingTransform = {
+      pageId,
+      slotOffsetX,
       layerIds: [targetLayerId],
       entries,
       mode: 'paste',
-      sourceBounds,
-      originCenter,
-      baseRegion: clipboard.baseRegion,
+      sourceBoundsLocal,
+      originCenterLocal,
+      baseRegionLocal: clipboard.baseRegion,
       previousSelectionMask,
-      transform,
-      historyEntry: {tiles: new Map()},
+      transformLocal,
+      historyEntry: {pageId, tiles: new Map()},
     };
+    this.invalidateCompositeCache();
 
     return {
       layerIds: [targetLayerId],
-      sourceBounds,
-      originCenter,
-      transform: {...transform},
+      sourceBounds: shiftBounds(sourceBoundsLocal, slotOffsetX),
+      originCenter: shiftPoint(originCenterLocal, slotOffsetX),
+      baseRegion: shiftRegion(clipboard.baseRegion, slotOffsetX),
+      transform: shiftTransform(transformLocal, slotOffsetX),
       hasAnyPixels: true,
     };
   }
 
-  /**
-   * Starts a non-destructive floating transform session for a locally imported image
-   * targeting a single user-selected layer.
-   * Cancelling leaves all tiles untouched; committing rasterizes to targetLayerId
-   * as 1 atomic Undo step and clears the selection mask so drawing can resume immediately.
-   */
   public beginImageInsertTransform(
+    pageId: string,
+    slotOffsetX: number,
     targetLayerId: LayerId,
     sourceCanvas: HTMLCanvasElement,
     worldWidth: number,
@@ -2891,35 +3201,36 @@ export class InfiniteCanvasEngine {
       this.commitSelectionTransform();
     }
 
+    const centerLocal = shiftPoint(centerWorld, -slotOffsetX);
     const previousSelectionMask = this.selectionMask;
     const halfW = Math.max(4, worldWidth * 0.5);
     const halfH = Math.max(4, worldHeight * 0.5);
 
-    const sourceBounds: WorldBounds = {
-      minX: centerWorld.x - halfW,
-      minY: centerWorld.y - halfH,
-      maxX: centerWorld.x + halfW,
-      maxY: centerWorld.y + halfH,
+    const sourceBoundsLocal: WorldBounds = {
+      minX: centerLocal.x - halfW,
+      minY: centerLocal.y - halfH,
+      maxX: centerLocal.x + halfW,
+      maxY: centerLocal.y + halfH,
     };
-    const originCenter: Point2D = {
-      x: centerWorld.x,
-      y: centerWorld.y,
+    const originCenterLocal: Point2D = {
+      x: centerLocal.x,
+      y: centerLocal.y,
     };
-    const baseRegion: SelectionRegion = {
+    const baseRegionLocal: SelectionRegion = {
       shape: 'rect',
       worldPoints: [
-        {x: sourceBounds.minX, y: sourceBounds.minY},
-        {x: sourceBounds.maxX, y: sourceBounds.minY},
-        {x: sourceBounds.maxX, y: sourceBounds.maxY},
-        {x: sourceBounds.minX, y: sourceBounds.maxY},
+        {x: sourceBoundsLocal.minX, y: sourceBoundsLocal.minY},
+        {x: sourceBoundsLocal.maxX, y: sourceBoundsLocal.minY},
+        {x: sourceBoundsLocal.maxX, y: sourceBoundsLocal.maxY},
+        {x: sourceBoundsLocal.minX, y: sourceBoundsLocal.maxY},
       ],
-      bounds: {...sourceBounds},
+      bounds: {...sourceBoundsLocal},
     };
 
-    const transform = createIdentityTransform(sourceBounds);
-    transform.centerX = centerWorld.x;
-    transform.centerY = centerWorld.y;
-    transform.rotation = initialRotation;
+    const transformLocal = createIdentityTransform(sourceBoundsLocal);
+    transformLocal.centerX = centerLocal.x;
+    transformLocal.centerY = centerLocal.y;
+    transformLocal.rotation = initialRotation;
 
     const entries = new Map<LayerId, FloatingTransformLayerEntry>();
     entries.set(targetLayerId, {
@@ -2929,29 +3240,35 @@ export class InfiniteCanvasEngine {
     });
 
     this.floatingTransform = {
+      pageId,
+      slotOffsetX,
       layerIds: [targetLayerId],
       entries,
       mode: 'image',
-      sourceBounds,
-      originCenter,
-      baseRegion,
+      sourceBoundsLocal,
+      originCenterLocal,
+      baseRegionLocal,
       previousSelectionMask,
-      transform,
-      historyEntry: {tiles: new Map()},
+      transformLocal,
+      historyEntry: {pageId, tiles: new Map()},
     };
+    this.invalidateCompositeCache();
 
     return {
       layerIds: [targetLayerId],
-      sourceBounds,
-      originCenter,
-      baseRegion,
-      transform: {...transform},
+      sourceBounds: shiftBounds(sourceBoundsLocal, slotOffsetX),
+      originCenter: shiftPoint(originCenterLocal, slotOffsetX),
+      baseRegion: shiftRegion(baseRegionLocal, slotOffsetX),
+      transform: shiftTransform(transformLocal, slotOffsetX),
     };
   }
 
-  public updateSelectionTransform(nextTransform: SelectionTransform): void {
+  public updateSelectionTransform(nextWorldTransform: SelectionTransform): void {
     if (!this.floatingTransform) return;
-    this.floatingTransform.transform = {...nextTransform};
+    this.floatingTransform.transformLocal = shiftTransform(
+      nextWorldTransform,
+      -this.floatingTransform.slotOffsetX
+    );
   }
 
   public commitSelectionTransform(): SelectionRegion | null {
@@ -2959,24 +3276,25 @@ export class InfiniteCanvasEngine {
     if (!ft) return null;
     this.floatingTransform = null;
 
-    const nextRegion = transformSelectionRegion(
-      ft.baseRegion,
-      ft.originCenter,
-      ft.transform
+    const nextLocalRegion = transformSelectionRegion(
+      ft.baseRegionLocal,
+      ft.originCenterLocal,
+      ft.transformLocal
     );
     const pad = 4;
     const commitBounds: WorldBounds = {
-      minX: nextRegion.bounds.minX - pad,
-      minY: nextRegion.bounds.minY - pad,
-      maxX: nextRegion.bounds.maxX + pad,
-      maxY: nextRegion.bounds.maxY + pad,
+      minX: nextLocalRegion.bounds.minX - pad,
+      minY: nextLocalRegion.bounds.minY - pad,
+      maxX: nextLocalRegion.bounds.maxX + pad,
+      maxY: nextLocalRegion.bounds.maxY + pad,
     };
-    const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
-    const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
+    const w = ft.sourceBoundsLocal.maxX - ft.sourceBoundsLocal.minX;
+    const h = ft.sourceBoundsLocal.maxY - ft.sourceBoundsLocal.minY;
 
     for (const entry of ft.entries.values()) {
       if (!entry.hasPixels) continue;
       this.drawAcrossTiles(
+        ft.pageId,
         entry.layerId,
         commitBounds,
         ft.historyEntry,
@@ -2984,11 +3302,11 @@ export class InfiniteCanvasEngine {
         (ctx) => {
           ctx.imageSmoothingEnabled = true;
           ctx.imageSmoothingQuality = 'high';
-          ctx.translate(ft.transform.centerX, ft.transform.centerY);
-          ctx.rotate(ft.transform.rotation);
+          ctx.translate(ft.transformLocal.centerX, ft.transformLocal.centerY);
+          ctx.rotate(ft.transformLocal.rotation);
           ctx.scale(
-            ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
-            ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+            ft.transformLocal.scaleX * (ft.transformLocal.flipX ? -1 : 1),
+            ft.transformLocal.scaleY * (ft.transformLocal.flipY ? -1 : 1)
           );
           ctx.drawImage(entry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
         },
@@ -2997,12 +3315,19 @@ export class InfiniteCanvasEngine {
     }
 
     this.finalizeHistoryEntry(ft.historyEntry);
+
     if (ft.mode === 'image') {
       this.selectionMask = null;
       return null;
     }
-    this.selectionMask = nextRegion;
-    return nextRegion;
+    const nextWorldRegion = shiftRegion(nextLocalRegion, ft.slotOffsetX);
+    this.selectionMask = {
+      pageId: ft.pageId,
+      slotOffsetX: ft.slotOffsetX,
+      localRegion: nextLocalRegion,
+      worldRegion: nextWorldRegion,
+    };
+    return nextWorldRegion;
   }
 
   public cancelSelectionTransform(): SelectionRegion | null {
@@ -3011,15 +3336,23 @@ export class InfiniteCanvasEngine {
     this.floatingTransform = null;
     this.rollbackHistoryEntry(ft.historyEntry);
     this.selectionMask = ft.previousSelectionMask;
-    return ft.previousSelectionMask;
+    return ft.previousSelectionMask?.worldRegion ?? null;
   }
 
   public flipSelectionInstant(
+    pageId: string,
+    slotOffsetX: number,
     targetLayers: LayerId | readonly LayerId[],
-    region: SelectionRegion,
+    worldRegion: SelectionRegion,
     axis: 'horizontal' | 'vertical'
   ): SelectionRegion | null {
-    const started = this.beginSelectionTransform(targetLayers, region, 'move');
+    const started = this.beginSelectionTransform(
+      pageId,
+      slotOffsetX,
+      targetLayers,
+      worldRegion,
+      'move'
+    );
     if (!started) return null;
     this.updateSelectionTransform({
       ...started.transform,
@@ -3030,15 +3363,13 @@ export class InfiniteCanvasEngine {
   }
 
   /**
-   * Safe bounded scanline flood fill in infinite canvas space.
-   * Uses the visible viewport + margin as boundary so unbounded fills never hang.
+   * Page-bounded scanline flood fill strictly within [0, 0, PAGE_WIDTH, PAGE_HEIGHT].
    */
   public floodFill(
+    pageId: string,
+    slotOffsetX: number,
     layerId: LayerId,
     startWorld: Point2D,
-    vw: number,
-    vh: number,
-    camera: CameraState,
     color: string,
     opacity: number,
     tolerance: number
@@ -3046,20 +3377,19 @@ export class InfiniteCanvasEngine {
     if (this.activeStroke) {
       this.endStroke();
     }
-    const worldBounds = getVisibleWorldBounds(vw, vh, camera, 80);
-    const minX = Math.floor(Math.min(worldBounds.minX, startWorld.x - 16));
-    const minY = Math.floor(Math.min(worldBounds.minY, startWorld.y - 16));
-    const maxX = Math.ceil(Math.max(worldBounds.maxX, startWorld.x + 16));
-    const maxY = Math.ceil(Math.max(worldBounds.maxY, startWorld.y + 16));
+    const startLocal = shiftPoint(startWorld, -slotOffsetX);
+    if (
+      startLocal.x < 0 ||
+      startLocal.x >= PAGE_WIDTH ||
+      startLocal.y < 0 ||
+      startLocal.y >= PAGE_HEIGHT
+    ) {
+      return false;
+    }
 
-    const worldW = Math.max(1, maxX - minX);
-    const worldH = Math.max(1, maxY - minY);
-
-    // Cap working pixel grid so flood fill stays instant even when zoomed way out
-    const maxDim = 1200;
-    const scale = Math.min(1, maxDim / Math.max(worldW, worldH));
-    const gridW = Math.max(1, Math.round(worldW * scale));
-    const gridH = Math.max(1, Math.round(worldH * scale));
+    const scale = 0.5; // 768 x 1024 grid for crisp, instant page-bounded fill
+    const gridW = Math.round(PAGE_WIDTH * scale);
+    const gridH = Math.round(PAGE_HEIGHT * scale);
 
     const workCanvas = document.createElement('canvas');
     workCanvas.width = gridW;
@@ -3067,20 +3397,17 @@ export class InfiniteCanvasEngine {
     const wCtx = workCanvas.getContext('2d', {willReadFrequently: true});
     if (!wCtx) return false;
 
-    // Composite active layer tiles seamlessly into the working grid
-    const tileRange = getTileRangeForBounds({minX, minY, maxX, maxY});
-    const layerMap = this.layerTiles.get(layerId);
+    const layerMap = this.pageTiles.get(pageId)?.get(layerId);
     wCtx.save();
     wCtx.scale(scale, scale);
-    wCtx.translate(-minX, -minY);
-    this.drawTileMapSeamless(wCtx, layerMap, tileRange, {
-      maxStitchDim: 3072,
+    this.drawTileMapSeamless(wCtx, layerMap, FULL_PAGE_TILE_RANGE, {
+      maxStitchDim: 2048,
       desiredScreenScale: scale,
     });
     wCtx.restore();
 
-    const sx = clamp(Math.floor((startWorld.x - minX) * scale), 0, gridW - 1);
-    const sy = clamp(Math.floor((startWorld.y - minY) * scale), 0, gridH - 1);
+    const sx = clamp(Math.floor(startLocal.x * scale), 0, gridW - 1);
+    const sy = clamp(Math.floor(startLocal.y * scale), 0, gridH - 1);
 
     const srcData = wCtx.getImageData(0, 0, gridW, gridH).data;
     const startIdx = (sy * gridW + sx) * 4;
@@ -3092,7 +3419,6 @@ export class InfiniteCanvasEngine {
     const fillRgb = hexToRgb(color);
     const fillA = Math.round(clamp(opacity, 0.05, 1) * 255);
 
-    // Skip if clicking pixel already identical to target fill
     if (
       Math.abs(sr - fillRgb.r) <= 2 &&
       Math.abs(sg - fillRgb.g) <= 2 &&
@@ -3110,7 +3436,6 @@ export class InfiniteCanvasEngine {
       const idx = pixelOffset * 4;
       const a = srcData[idx + 3];
       if (sa < 12) {
-        // Clicking transparent canvas: fill transparent & lightly anti-aliased pixels
         return a <= Math.max(24, tol * 0.7);
       }
       if (a < 12) return false;
@@ -3121,16 +3446,19 @@ export class InfiniteCanvasEngine {
       return dr <= tol && dg <= tol && db <= tol && da <= tol + 24;
     };
 
-    // Fast iterative scanline flood fill
     const stack: number[] = [sx, sy];
     let filledCount = 0;
 
     while (stack.length > 0) {
       const cy = stack.pop()!;
       let cx = stack.pop()!;
-      let rowOffset = cy * gridW;
+      const rowOffset = cy * gridW;
 
-      while (cx >= 0 && !visited[rowOffset + cx] && matchesTarget(rowOffset + cx)) {
+      while (
+        cx >= 0 &&
+        !visited[rowOffset + cx] &&
+        matchesTarget(rowOffset + cx)
+      ) {
         cx--;
       }
       cx++;
@@ -3174,7 +3502,6 @@ export class InfiniteCanvasEngine {
 
     if (filledCount === 0) return false;
 
-    // 1px fringe dilation to eliminate anti-aliasing seams against line art
     const maskCanvas = document.createElement('canvas');
     maskCanvas.width = gridW;
     maskCanvas.height = gridH;
@@ -3208,81 +3535,72 @@ export class InfiniteCanvasEngine {
     }
     mCtx.putImageData(outImg, 0, 0);
 
-    // Stamp filled mask across affected tiles on active layer
-    const entry: HistoryEntry = {tiles: new Map()};
+    const entry: HistoryEntry = {pageId, tiles: new Map()};
     this.drawAcrossTiles(
+      pageId,
       layerId,
-      {minX, minY, maxX, maxY},
+      FULL_PAGE_BOUNDS,
       entry,
       null,
       (ctx) => {
-        ctx.drawImage(maskCanvas, minX, minY, worldW, worldH);
+        ctx.drawImage(maskCanvas, 0, 0, PAGE_WIDTH, PAGE_HEIGHT);
       }
     );
     this.finalizeHistoryEntry(entry);
     return true;
   }
 
-  private drawBoardGrid(
+  private drawPageGrid(
     ctx: CanvasRenderingContext2D,
-    worldBounds: WorldBounds,
     screenScale: number,
     grid?: BoardGridSettings
   ): void {
     if (!grid || !grid.visible || grid.opacity <= 0) return;
 
     const safeScale = Math.max(0.05, screenScale);
-    const baseSpacing = clamp(Math.round(grid.spacing || 40), 16, 160);
-    const minScreenGap = grid.type === 'dot' ? 10 : 8;
+    const baseSpacing = clamp(Math.round(grid.spacing || 48), 16, 160);
+    const minScreenGap = grid.type === 'dot' ? 9 : 7;
 
     let step = baseSpacing;
-    while (step * safeScale < minScreenGap && step < baseSpacing * 64) {
+    while (step * safeScale < minScreenGap && step < baseSpacing * 16) {
       step *= 2;
     }
-
-    const spanX = Math.max(1, worldBounds.maxX - worldBounds.minX);
-    const spanY = Math.max(1, worldBounds.maxY - worldBounds.minY);
-    const maxLinesPerAxis = grid.type === 'dot' ? 140 : 320;
-    while (
-      (spanX / step > maxLinesPerAxis || spanY / step > maxLinesPerAxis) &&
-      step < baseSpacing * 256
-    ) {
-      step *= 2;
-    }
-
-    const startX = Math.floor(worldBounds.minX / step) * step;
-    const endX = Math.ceil(worldBounds.maxX / step) * step;
-    const startY = Math.floor(worldBounds.minY / step) * step;
-    const endY = Math.ceil(worldBounds.maxY / step) * step;
 
     ctx.save();
     ctx.globalAlpha = clamp(grid.opacity, 0.05, 1);
 
-    if (grid.type === 'grid' || grid.type === 'ruled') {
+    if (grid.type === 'ruled') {
+      const marginX = 72;
+      const topMargin = Math.max(step * 2, 112);
       ctx.strokeStyle = grid.color;
-      ctx.lineWidth = 1 / safeScale;
+      ctx.lineWidth = Math.max(1, 1.15 / safeScale);
       ctx.beginPath();
-
-      if (grid.type === 'grid') {
-        for (let x = startX; x <= endX; x += step) {
-          ctx.moveTo(x, worldBounds.minY);
-          ctx.lineTo(x, worldBounds.maxY);
-        }
+      for (let y = topMargin; y <= PAGE_HEIGHT - step; y += step) {
+        ctx.moveTo(marginX, y);
+        ctx.lineTo(PAGE_WIDTH - marginX, y);
       }
-      for (let y = startY; y <= endY; y += step) {
-        ctx.moveTo(worldBounds.minX, y);
-        ctx.lineTo(worldBounds.maxX, y);
+      ctx.stroke();
+    } else if (grid.type === 'grid') {
+      ctx.strokeStyle = grid.color;
+      ctx.lineWidth = Math.max(0.85, 1 / safeScale);
+      ctx.beginPath();
+      for (let x = step; x < PAGE_WIDTH; x += step) {
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, PAGE_HEIGHT);
       }
-
+      for (let y = step; y < PAGE_HEIGHT; y += step) {
+        ctx.moveTo(0, y);
+        ctx.lineTo(PAGE_WIDTH, y);
+      }
       ctx.stroke();
     } else if (grid.type === 'dot') {
       ctx.fillStyle = grid.color;
       const dotRadius =
-        clamp(1.25 * Math.sqrt(Math.max(0.25, safeScale)), 1.0, 2.2) /
+        clamp(1.35 * Math.sqrt(Math.max(0.25, safeScale)), 1.0, 2.3) /
         safeScale;
       ctx.beginPath();
-      for (let y = startY; y <= endY; y += step) {
-        for (let x = startX; x <= endX; x += step) {
+      for (let y = step; y < PAGE_HEIGHT; y += step) {
+        for (let x = step; x < PAGE_WIDTH; x += step) {
           ctx.moveTo(x + dotRadius, y);
           ctx.arc(x, y, dotRadius, 0, Math.PI * 2);
         }
@@ -3324,72 +3642,25 @@ export class InfiniteCanvasEngine {
     return ctx;
   }
 
-  private renderBackgroundAndGrid(
-    ctx: CanvasRenderingContext2D,
-    vw: number,
-    vh: number,
-    dpr: number,
-    camera: CameraState,
-    visibleBounds: WorldBounds,
-    backgroundColor: string,
-    grid?: BoardGridSettings
-  ): void {
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.fillStyle = backgroundColor;
-    ctx.fillRect(0, 0, vw, vh);
-
-    ctx.translate(vw / 2, vh / 2);
-    ctx.scale(camera.zoom, camera.zoom);
-    ctx.rotate(camera.rotation);
-    ctx.translate(-camera.x, -camera.y);
-
-    this.drawBoardGrid(ctx, visibleBounds, camera.zoom, grid);
-
-    // Subtle luminance-adaptive origin anchor mark at world (0,0)
-    const bgRgb = hexToRgb(backgroundColor);
-    const luminance = 0.299 * bgRgb.r + 0.587 * bgRgb.g + 0.114 * bgRgb.b;
-    const crossHalf = 10 / camera.zoom;
-    ctx.save();
-    ctx.strokeStyle =
-      luminance < 128
-        ? 'rgba(255, 255, 255, 0.24)'
-        : 'rgba(24, 24, 27, 0.14)';
-    ctx.lineWidth = 1 / camera.zoom;
-    ctx.beginPath();
-    ctx.moveTo(-crossHalf, 0);
-    ctx.lineTo(crossHalf, 0);
-    ctx.moveTo(0, -crossHalf);
-    ctx.lineTo(0, crossHalf);
-    ctx.stroke();
-    ctx.restore();
-  }
-
   private renderSingleLayerLive(
     ctx: CanvasRenderingContext2D,
+    pageId: string,
     layer: LayerConfig,
     camera: CameraState,
-    visibleTileRange: {
-      minTx: number;
-      maxTx: number;
-      minTy: number;
-      maxTy: number;
-    },
     screenScale: number
   ): void {
-    const tileMap = this.layerTiles.get(layer.id);
+    const tileMap = this.pageTiles.get(pageId)?.get(layer.id);
 
     ctx.save();
     ctx.globalAlpha = layer.opacity;
-    this.drawTileMapSeamless(ctx, tileMap, visibleTileRange, {
-      maxStitchDim: 2560,
+    this.drawTileMapSeamless(ctx, tileMap, FULL_PAGE_TILE_RANGE, {
+      maxStitchDim: 2048,
       desiredScreenScale: screenScale,
     });
 
-    // Live semi-transparent ink preview layer before stroke commits
     if (
       this.activeStroke &&
+      this.activeStroke.pageId === pageId &&
       this.activeStroke.layerId === layer.id &&
       this.activeStroke.inkBufferTiles
     ) {
@@ -3398,17 +3669,17 @@ export class InfiniteCanvasEngine {
       this.drawTileMapSeamless(
         ctx,
         this.activeStroke.inkBufferTiles,
-        visibleTileRange,
+        FULL_PAGE_TILE_RANGE,
         {
-          maxStitchDim: 2560,
+          maxStitchDim: 2048,
           desiredScreenScale: screenScale,
         }
       );
     }
 
-    // Live watercolor preview layer before stroke commits
     if (
       this.activeStroke &&
+      this.activeStroke.pageId === pageId &&
       this.activeStroke.layerId === layer.id &&
       this.activeStroke.watercolorTiles
     ) {
@@ -3417,17 +3688,17 @@ export class InfiniteCanvasEngine {
       this.drawTileMapSeamless(
         ctx,
         this.activeStroke.watercolorTiles,
-        visibleTileRange,
+        FULL_PAGE_TILE_RANGE,
         {
-          maxStitchDim: 2560,
+          maxStitchDim: 2048,
           desiredScreenScale: screenScale,
         }
       );
     }
 
-    // Zero-lag transient chase & predicted tip preview for pen strokes
     if (
       this.activeStroke &&
+      this.activeStroke.pageId === pageId &&
       this.activeStroke.layerId === layer.id &&
       this.activeStroke.hasMoved &&
       this.activeStroke.tool === 'pen' &&
@@ -3444,11 +3715,10 @@ export class InfiniteCanvasEngine {
           previewChain.push(pt);
         }
       };
-      pushIfDistinct(s.lastWorld);
-      pushIfDistinct(s.lastRawWorld);
-      // Append up to 2 predicted pointer positions for ultra-responsive stylus feel
-      for (let pi = 0; pi < Math.min(2, s.predictedPoints.length); pi++) {
-        pushIfDistinct(s.predictedPoints[pi]);
+      pushIfDistinct(s.lastLocal);
+      pushIfDistinct(s.lastRawLocal);
+      for (let pi = 0; pi < Math.min(2, s.predictedPointsLocal.length); pi++) {
+        pushIfDistinct(s.predictedPointsLocal[pi]);
       }
 
       if (previewChain.length >= 2) {
@@ -3480,24 +3750,183 @@ export class InfiniteCanvasEngine {
       }
     }
 
-    // Live floating selection transform preview at each target layer's exact z-order
-    const floatingEntry = this.floatingTransform?.entries.get(layer.id);
+    const floatingEntry =
+      this.floatingTransform?.pageId === pageId
+        ? this.floatingTransform.entries.get(layer.id)
+        : undefined;
     if (this.floatingTransform && floatingEntry && floatingEntry.hasPixels) {
       const ft = this.floatingTransform;
-      const w = ft.sourceBounds.maxX - ft.sourceBounds.minX;
-      const h = ft.sourceBounds.maxY - ft.sourceBounds.minY;
+      const w = ft.sourceBoundsLocal.maxX - ft.sourceBoundsLocal.minX;
+      const h = ft.sourceBoundsLocal.maxY - ft.sourceBoundsLocal.minY;
       ctx.save();
       ctx.globalAlpha = layer.opacity;
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      ctx.translate(ft.transform.centerX, ft.transform.centerY);
-      ctx.rotate(ft.transform.rotation);
+      ctx.translate(ft.transformLocal.centerX, ft.transformLocal.centerY);
+      ctx.rotate(ft.transformLocal.rotation);
       ctx.scale(
-        ft.transform.scaleX * (ft.transform.flipX ? -1 : 1),
-        ft.transform.scaleY * (ft.transform.flipY ? -1 : 1)
+        ft.transformLocal.scaleX * (ft.transformLocal.flipX ? -1 : 1),
+        ft.transformLocal.scaleY * (ft.transformLocal.flipY ? -1 : 1)
       );
       ctx.drawImage(floatingEntry.sourceCanvas, -w * 0.5, -h * 0.5, w, h);
       ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  private drawDeskAndSpreadBackdrop(
+    ctx: CanvasRenderingContext2D,
+    vw: number,
+    vh: number,
+    dpr: number,
+    camera: CameraState,
+    slots: PageSlot[]
+  ): void {
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = DESK_MAT_BG;
+    ctx.fillRect(0, 0, vw, vh);
+
+    ctx.translate(vw / 2, vh / 2);
+    ctx.scale(camera.zoom, camera.zoom);
+    ctx.rotate(camera.rotation);
+    ctx.translate(-camera.x, -camera.y);
+
+    if (slots.length === 0) return;
+
+    // Subtle soft ambient shadow behind the paper sheet(s)
+    const minX = Math.min(...slots.map((s) => s.offsetX));
+    const maxX = Math.max(...slots.map((s) => s.offsetX + PAGE_WIDTH));
+    const sheetW = maxX - minX;
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(24, 24, 27, 0.11)';
+    ctx.shadowBlur = Math.max(10, 26 * camera.zoom);
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = Math.max(3, 8 * camera.zoom);
+    ctx.fillStyle = '#FFFFFF';
+    ctx.fillRect(minX, 0, sheetW, PAGE_HEIGHT);
+    ctx.restore();
+  }
+
+  private drawSpreadOverlays(
+    ctx: CanvasRenderingContext2D,
+    camera: CameraState,
+    slots: PageSlot[],
+    focusedPageId: string
+  ): void {
+    const invZoom = 1 / Math.max(0.1, camera.zoom);
+
+    // Subtle center gutter shadow in 2-page spread mode
+    if (slots.length === 2) {
+      const gutterX = PAGE_WIDTH;
+      const halfGutter = 52;
+      const leftGrad = ctx.createLinearGradient(
+        gutterX - halfGutter,
+        0,
+        gutterX,
+        0
+      );
+      leftGrad.addColorStop(0, 'rgba(24, 24, 27, 0)');
+      leftGrad.addColorStop(0.7, 'rgba(24, 24, 27, 0.035)');
+      leftGrad.addColorStop(1, 'rgba(24, 24, 27, 0.11)');
+      ctx.fillStyle = leftGrad;
+      ctx.fillRect(gutterX - halfGutter, 0, halfGutter, PAGE_HEIGHT);
+
+      const rightGrad = ctx.createLinearGradient(
+        gutterX,
+        0,
+        gutterX + halfGutter,
+        0
+      );
+      rightGrad.addColorStop(0, 'rgba(24, 24, 27, 0.09)');
+      rightGrad.addColorStop(0.3, 'rgba(24, 24, 27, 0.025)');
+      rightGrad.addColorStop(1, 'rgba(24, 24, 27, 0)');
+      ctx.fillStyle = rightGrad;
+      ctx.fillRect(gutterX, 0, halfGutter, PAGE_HEIGHT);
+
+      ctx.strokeStyle = 'rgba(24, 24, 27, 0.12)';
+      ctx.lineWidth = Math.max(1, invZoom);
+      ctx.beginPath();
+      ctx.moveTo(gutterX, 0);
+      ctx.lineTo(gutterX, PAGE_HEIGHT);
+      ctx.stroke();
+    }
+
+    // Crisp hairline borders, active spread-page accent, and outer-edge bookmark sticky tabs
+    for (const slot of slots) {
+      ctx.strokeStyle = 'rgba(24, 24, 27, 0.09)';
+      ctx.lineWidth = Math.max(1, invZoom);
+      ctx.strokeRect(slot.offsetX, 0, PAGE_WIDTH, PAGE_HEIGHT);
+
+      if (slots.length === 2 && slot.page.id === focusedPageId) {
+        ctx.fillStyle = 'rgba(24, 24, 27, 0.28)';
+        const barH = Math.max(3, 3.5 * invZoom);
+        ctx.fillRect(slot.offsetX, 0, PAGE_WIDTH, barH);
+      }
+
+      const bm = getBookmarkColorMeta(slot.page.bookmarkColor);
+      if (bm) {
+        const tabW = Math.max(12, Math.min(24, 10 * invZoom));
+        const tabH = 144;
+        const tabY = 104;
+        const isLeftOuter = slot.side === 'left';
+        const tabX = isLeftOuter
+          ? slot.offsetX - tabW + 2
+          : slot.offsetX + PAGE_WIDTH - 2;
+        const r = Math.min(6, tabW * 0.45);
+
+        ctx.save();
+        ctx.fillStyle = bm.hex;
+        ctx.beginPath();
+        if (isLeftOuter) {
+          ctx.moveTo(tabX + tabW, tabY);
+          ctx.lineTo(tabX + r, tabY);
+          ctx.quadraticCurveTo(tabX, tabY, tabX, tabY + r);
+          ctx.lineTo(tabX, tabY + tabH - r);
+          ctx.quadraticCurveTo(tabX, tabY + tabH, tabX + r, tabY + tabH);
+          ctx.lineTo(tabX + tabW, tabY + tabH);
+        } else {
+          ctx.moveTo(tabX, tabY);
+          ctx.lineTo(tabX + tabW - r, tabY);
+          ctx.quadraticCurveTo(tabX + tabW, tabY, tabX + tabW, tabY + r);
+          ctx.lineTo(tabX + tabW, tabY + tabH - r);
+          ctx.quadraticCurveTo(
+            tabX + tabW,
+            tabY + tabH,
+            tabX + tabW - r,
+            tabY + tabH
+          );
+          ctx.lineTo(tabX, tabY + tabH);
+        }
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+  }
+
+  private renderSlotStatic(
+    ctx: CanvasRenderingContext2D,
+    slot: PageSlot,
+    camera: CameraState,
+    screenScale: number
+  ): void {
+    ctx.save();
+    ctx.translate(slot.offsetX, 0);
+    ctx.beginPath();
+    ctx.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+    ctx.clip();
+
+    ctx.fillStyle = slot.page.backgroundColor || '#FFFFFF';
+    ctx.fillRect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+    this.drawPageGrid(ctx, camera.zoom, slot.page.grid);
+
+    for (const layer of slot.page.layers) {
+      if (!layer.visible || layer.opacity <= 0) continue;
+      this.renderSingleLayerLive(ctx, slot.page.id, layer, camera, screenScale);
     }
 
     ctx.restore();
@@ -3510,31 +3939,39 @@ export class InfiniteCanvasEngine {
     vh: number,
     dpr: number,
     camera: CameraState,
-    layers: LayerConfig[],
+    slots: PageSlot[],
+    focusedPageId: string,
+    activePageId: string,
     activeLayerId: LayerId,
-    backgroundColor: string,
-    visibleBounds: WorldBounds,
-    visibleTileRange: {
-      minTx: number;
-      maxTx: number;
-      minTy: number;
-      maxTy: number;
-    },
-    screenScale: number,
-    grid?: BoardGridSettings
+    screenScale: number
   ): StrokeCompositeCache | null {
-    const activeIdx = layers.findIndex((l) => l.id === activeLayerId);
+    const activeSlot = slots.find((s) => s.page.id === activePageId);
+    if (!activeSlot) return null;
+    const activeIdx = activeSlot.page.layers.findIndex(
+      (l) => l.id === activeLayerId
+    );
     if (activeIdx < 0) return null;
 
-    const layerSig = layers
-      .map((l) => `${l.id}:${l.visible ? 1 : 0}:${l.opacity.toFixed(2)}`)
-      .join(',');
-    const gridSig = grid
-      ? `${grid.visible ? 1 : 0}:${grid.type}:${grid.color}:${grid.opacity.toFixed(2)}:${grid.spacing}`
-      : 'none';
+    const slotsSig = slots
+      .map((s) => {
+        const lSig = s.page.layers
+          .map((l) => `${l.id}:${l.visible ? 1 : 0}:${l.opacity.toFixed(2)}`)
+          .join(',');
+        const g = s.page.grid;
+        const gSig = `${g.visible ? 1 : 0}:${g.type}:${g.color}:${g.opacity.toFixed(
+          2
+        )}:${g.spacing}`;
+        return `${s.page.id}@${s.offsetX}:${s.page.backgroundColor}:${
+          s.page.bookmarkColor ?? ''
+        }:${gSig}:${lSig}`;
+      })
+      .join(';');
+
     const key = [
-      this.boardId,
+      this.notebookId,
+      activePageId,
       activeLayerId,
+      focusedPageId,
       targetW,
       targetH,
       dpr,
@@ -3542,9 +3979,7 @@ export class InfiniteCanvasEngine {
       camera.y.toFixed(2),
       camera.zoom.toFixed(4),
       camera.rotation.toFixed(4),
-      backgroundColor,
-      gridSig,
-      layerSig,
+      slotsSig,
     ].join('|');
 
     if (this.strokeCompositeCache && this.strokeCompositeCache.key === key) {
@@ -3561,81 +3996,87 @@ export class InfiniteCanvasEngine {
     if (!belowCtx) return null;
 
     belowCtx.save();
-    this.renderBackgroundAndGrid(
-      belowCtx,
-      vw,
-      vh,
-      dpr,
-      camera,
-      visibleBounds,
-      backgroundColor,
-      grid
-    );
+    this.drawDeskAndSpreadBackdrop(belowCtx, vw, vh, dpr, camera, slots);
+
+    // Render all non-active slots completely into belowCanvas
+    for (const slot of slots) {
+      if (slot.page.id === activePageId) continue;
+      this.renderSlotStatic(belowCtx, slot, camera, screenScale);
+    }
+
+    // Render active slot background, grid, and layers strictly below activeLayerId
+    belowCtx.save();
+    belowCtx.translate(activeSlot.offsetX, 0);
+    belowCtx.beginPath();
+    belowCtx.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+    belowCtx.clip();
+    belowCtx.fillStyle = activeSlot.page.backgroundColor || '#FFFFFF';
+    belowCtx.fillRect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+    this.drawPageGrid(belowCtx, camera.zoom, activeSlot.page.grid);
+
     for (let i = 0; i < activeIdx; i++) {
-      const layer = layers[i];
+      const layer = activeSlot.page.layers[i];
       if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
+      const tileMap = this.pageTiles.get(activePageId)?.get(layer.id);
       if (!tileMap || tileMap.size === 0) continue;
       belowCtx.save();
       belowCtx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(belowCtx, tileMap, visibleTileRange, {
-        maxStitchDim: 2560,
+      this.drawTileMapSeamless(belowCtx, tileMap, FULL_PAGE_TILE_RANGE, {
+        maxStitchDim: 2048,
         desiredScreenScale: screenScale,
       });
       belowCtx.restore();
     }
     belowCtx.restore();
+    belowCtx.restore();
 
+    // Render layers strictly above activeLayerId + spread gutter/borders/bookmarks into aboveCanvas
     const aboveCanvas =
       this.strokeCompositeCache?.aboveCanvas ?? document.createElement('canvas');
-    let hasAboveLayers = false;
-    for (let i = activeIdx + 1; i < layers.length; i++) {
-      const layer = layers[i];
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (tileMap && tileMap.size > 0) {
-        hasAboveLayers = true;
-        break;
-      }
+    if (aboveCanvas.width !== targetW || aboveCanvas.height !== targetH) {
+      aboveCanvas.width = targetW;
+      aboveCanvas.height = targetH;
     }
+    const aboveCtx = aboveCanvas.getContext('2d');
+    if (aboveCtx) {
+      aboveCtx.save();
+      aboveCtx.setTransform(1, 0, 0, 1, 0, 0);
+      aboveCtx.clearRect(0, 0, targetW, targetH);
+      aboveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      aboveCtx.translate(vw / 2, vh / 2);
+      aboveCtx.scale(camera.zoom, camera.zoom);
+      aboveCtx.rotate(camera.rotation);
+      aboveCtx.translate(-camera.x, -camera.y);
 
-    if (hasAboveLayers) {
-      if (aboveCanvas.width !== targetW || aboveCanvas.height !== targetH) {
-        aboveCanvas.width = targetW;
-        aboveCanvas.height = targetH;
-      }
-      const aboveCtx = aboveCanvas.getContext('2d');
-      if (aboveCtx) {
+      aboveCtx.save();
+      aboveCtx.translate(activeSlot.offsetX, 0);
+      aboveCtx.beginPath();
+      aboveCtx.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+      aboveCtx.clip();
+      for (let i = activeIdx + 1; i < activeSlot.page.layers.length; i++) {
+        const layer = activeSlot.page.layers[i];
+        if (!layer.visible || layer.opacity <= 0) continue;
+        const tileMap = this.pageTiles.get(activePageId)?.get(layer.id);
+        if (!tileMap || tileMap.size === 0) continue;
         aboveCtx.save();
-        aboveCtx.setTransform(1, 0, 0, 1, 0, 0);
-        aboveCtx.clearRect(0, 0, targetW, targetH);
-        aboveCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
-        aboveCtx.translate(vw / 2, vh / 2);
-        aboveCtx.scale(camera.zoom, camera.zoom);
-        aboveCtx.rotate(camera.rotation);
-        aboveCtx.translate(-camera.x, -camera.y);
-        for (let i = activeIdx + 1; i < layers.length; i++) {
-          const layer = layers[i];
-          if (!layer.visible || layer.opacity <= 0) continue;
-          const tileMap = this.layerTiles.get(layer.id);
-          if (!tileMap || tileMap.size === 0) continue;
-          aboveCtx.save();
-          aboveCtx.globalAlpha = layer.opacity;
-          this.drawTileMapSeamless(aboveCtx, tileMap, visibleTileRange, {
-            maxStitchDim: 2560,
-            desiredScreenScale: screenScale,
-          });
-          aboveCtx.restore();
-        }
+        aboveCtx.globalAlpha = layer.opacity;
+        this.drawTileMapSeamless(aboveCtx, tileMap, FULL_PAGE_TILE_RANGE, {
+          maxStitchDim: 2048,
+          desiredScreenScale: screenScale,
+        });
         aboveCtx.restore();
       }
+      aboveCtx.restore();
+
+      this.drawSpreadOverlays(aboveCtx, camera, slots, focusedPageId);
+      aboveCtx.restore();
     }
 
     this.strokeCompositeCache = {
       key,
       belowCanvas,
       aboveCanvas,
-      hasAboveLayers,
+      hasAboveLayers: true,
     };
     return this.strokeCompositeCache;
   }
@@ -3645,9 +4086,8 @@ export class InfiniteCanvasEngine {
     vw: number,
     vh: number,
     camera: CameraState,
-    layers: LayerConfig[],
-    backgroundColor = '#FFFFFF',
-    grid?: BoardGridSettings,
+    slots: PageSlot[],
+    focusedPageId: string,
     options?: {desynchronized?: boolean}
   ): void {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -3665,17 +4105,21 @@ export class InfiniteCanvasEngine {
     );
     if (!ctx) return;
 
-    const visibleBounds = getVisibleWorldBounds(vw, vh, camera, 32);
-    const visibleTileRange = getTileRangeForBounds(visibleBounds);
     const screenScale = camera.zoom * dpr;
 
-    // O(1) active-stroke fast path: cache static layers above & below the active layer
-    // so multi-layer boards (up to 20 layers) stay silky-smooth at 60–120fps on pen displays
     if (this.activeStroke && !this.floatingTransform) {
-      const activeLayer = layers.find(
+      const activeSlot = slots.find(
+        (s) => s.page.id === this.activeStroke!.pageId
+      );
+      const activeLayer = activeSlot?.page.layers.find(
         (l) => l.id === this.activeStroke!.layerId
       );
-      if (activeLayer && activeLayer.visible && activeLayer.opacity > 0) {
+      if (
+        activeSlot &&
+        activeLayer &&
+        activeLayer.visible &&
+        activeLayer.opacity > 0
+      ) {
         const cache = this.ensureStrokeCompositeCache(
           targetW,
           targetH,
@@ -3683,13 +4127,11 @@ export class InfiniteCanvasEngine {
           vh,
           dpr,
           camera,
-          layers,
+          slots,
+          focusedPageId,
+          activeSlot.page.id,
           activeLayer.id,
-          backgroundColor,
-          visibleBounds,
-          visibleTileRange,
-          screenScale,
-          grid
+          screenScale
         );
         if (cache) {
           ctx.save();
@@ -3703,13 +4145,20 @@ export class InfiniteCanvasEngine {
           ctx.scale(camera.zoom, camera.zoom);
           ctx.rotate(camera.rotation);
           ctx.translate(-camera.x, -camera.y);
+
+          ctx.save();
+          ctx.translate(activeSlot.offsetX, 0);
+          ctx.beginPath();
+          ctx.rect(0, 0, PAGE_WIDTH, PAGE_HEIGHT);
+          ctx.clip();
           this.renderSingleLayerLive(
             ctx,
+            activeSlot.page.id,
             activeLayer,
             camera,
-            visibleTileRange,
             screenScale
           );
+          ctx.restore();
 
           if (cache.hasAboveLayers) {
             ctx.setTransform(1, 0, 0, 1, 0, 0);
@@ -3723,181 +4172,299 @@ export class InfiniteCanvasEngine {
     }
 
     ctx.save();
-    this.renderBackgroundAndGrid(
-      ctx,
-      vw,
-      vh,
-      dpr,
-      camera,
-      visibleBounds,
-      backgroundColor,
-      grid
-    );
+    this.drawDeskAndSpreadBackdrop(ctx, vw, vh, dpr, camera, slots);
 
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      this.renderSingleLayerLive(
-        ctx,
-        layer,
-        camera,
-        visibleTileRange,
-        screenScale
-      );
+    for (const slot of slots) {
+      this.renderSlotStatic(ctx, slot, camera, screenScale);
     }
 
+    this.drawSpreadOverlays(ctx, camera, slots, focusedPageId);
     ctx.restore();
   }
 
-  /**
-   * Exports either the entire current viewport OR a user-selected screen crop rect.
-   * Respects current zoom, pan, rotation, layer visibility, opacity, and optional ruling lines.
-   */
-  public async exportImage(params: {
-    cropRect: CropRectScreen | null;
-    vw: number;
-    vh: number;
-    camera: CameraState;
-    layers: LayerConfig[];
-    format: ExportFormat;
-    includeBackground: boolean;
-    backgroundColor: string;
-    grid?: BoardGridSettings;
-    includeGrid?: boolean;
-  }): Promise<{blob: Blob; width: number; height: number; previewUrl: string}> {
-    const {
-      cropRect,
-      vw,
-      vh,
-      camera,
-      layers,
-      format,
-      includeBackground,
-      backgroundColor,
-      grid,
-      includeGrid,
-    } = params;
-    const rect: CropRectScreen = cropRect ?? {x: 0, y: 0, width: vw, height: vh};
+  public renderPageToCanvas(
+    page: PageRecord,
+    options: {
+      scale?: number;
+      includeBackground: boolean;
+      includeGrid: boolean;
+    }
+  ): HTMLCanvasElement {
+    const scale = options.scale ?? 1;
+    const outW = Math.max(1, Math.round(PAGE_WIDTH * scale));
+    const outH = Math.max(1, Math.round(PAGE_HEIGHT * scale));
+    const c = document.createElement('canvas');
+    c.width = outW;
+    c.height = outH;
+    const ctx = c.getContext('2d')!;
 
-    const safeW = Math.max(8, Math.round(rect.width));
-    const safeH = Math.max(8, Math.round(rect.height));
-
-    // Export at crisp 2x retina scale, capped to 2400px max dimension for mobile reliability
-    const maxDim = 2400;
-    const exportScale = Math.min(2, maxDim / Math.max(safeW, safeH));
-    const outW = Math.max(1, Math.round(safeW * exportScale));
-    const outH = Math.max(1, Math.round(safeH * exportScale));
-
-    const outCanvas = document.createElement('canvas');
-    outCanvas.width = outW;
-    outCanvas.height = outH;
-    const ctx = outCanvas.getContext('2d')!;
-
-    if (includeBackground || format === 'jpeg') {
-      ctx.fillStyle = backgroundColor || '#FFFFFF';
+    if (options.includeBackground) {
+      ctx.fillStyle = page.backgroundColor || '#FFFFFF';
       ctx.fillRect(0, 0, outW, outH);
     }
 
     ctx.save();
-    ctx.scale(exportScale, exportScale);
-    ctx.translate(-rect.x, -rect.y);
+    ctx.scale(scale, scale);
 
-    // Exact same camera transform as viewport
-    ctx.translate(vw / 2, vh / 2);
-    ctx.scale(camera.zoom, camera.zoom);
-    ctx.rotate(camera.rotation);
-    ctx.translate(-camera.x, -camera.y);
-
-    const worldCorners = getScreenRectWorldCorners(
-      rect.x,
-      rect.y,
-      rect.width,
-      rect.height,
-      vw,
-      vh,
-      camera
-    );
-    const bounds = getBoundsOfPoints(worldCorners);
-
-    if (includeGrid && grid?.visible) {
-      this.drawBoardGrid(ctx, bounds, camera.zoom, grid);
+    if (options.includeGrid && page.grid?.visible) {
+      this.drawPageGrid(ctx, Math.max(0.5, scale), page.grid);
     }
 
-    const exportTileRange = getTileRangeForBounds(bounds, 1);
-
-    for (const layer of layers) {
+    for (const layer of page.layers) {
       if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
+      const tileMap = this.pageTiles.get(page.id)?.get(layer.id);
       if (!tileMap || tileMap.size === 0) continue;
-
       ctx.save();
       ctx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(ctx, tileMap, exportTileRange, {
-        maxStitchDim: 3072,
+      this.drawTileMapSeamless(ctx, tileMap, FULL_PAGE_TILE_RANGE, {
+        maxStitchDim: 2048,
+        desiredScreenScale: scale,
       });
       ctx.restore();
     }
 
     ctx.restore();
-
-    const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
-    const quality = format === 'jpeg' ? 0.92 : undefined;
-    const blob = await canvasToBlob(outCanvas, mime, quality);
-    if (!blob) {
-      throw new Error('画像の書き出しに失敗しました');
-    }
-    const previewUrl = outCanvas.toDataURL(mime, quality);
-    return {blob, width: outW, height: outH, previewUrl};
+    return c;
   }
 
-  public generateThumbnail(
-    vw: number,
-    vh: number,
-    camera: CameraState,
-    layers: LayerConfig[],
-    backgroundColor = '#FFFFFF',
-    grid?: BoardGridSettings
-  ): string {
-    const thumbW = 320;
-    const thumbH = 200;
+  public renderSpreadToCanvas(
+    slots: PageSlot[],
+    options: {
+      scale?: number;
+      includeBackground: boolean;
+      includeGrid: boolean;
+      includeGutter?: boolean;
+    }
+  ): HTMLCanvasElement {
+    const scale = options.scale ?? 1;
+    const count = Math.max(1, slots.length);
+    const outW = Math.max(1, Math.round(PAGE_WIDTH * count * scale));
+    const outH = Math.max(1, Math.round(PAGE_HEIGHT * scale));
     const c = document.createElement('canvas');
-    c.width = thumbW;
-    c.height = thumbH;
+    c.width = outW;
+    c.height = outH;
     const ctx = c.getContext('2d')!;
 
-    ctx.fillStyle = backgroundColor || '#FFFFFF';
-    ctx.fillRect(0, 0, thumbW, thumbH);
-
-    const scaleX = thumbW / Math.max(1, vw);
-    const scaleY = thumbH / Math.max(1, vh);
-    const fitScale = Math.min(scaleX, scaleY);
-
-    ctx.save();
-    ctx.translate(thumbW / 2, thumbH / 2);
-    ctx.scale(camera.zoom * fitScale, camera.zoom * fitScale);
-    ctx.rotate(camera.rotation);
-    ctx.translate(-camera.x, -camera.y);
-
-    const visibleBounds = getVisibleWorldBounds(vw, vh, camera, 120);
-    this.drawBoardGrid(ctx, visibleBounds, camera.zoom * fitScale, grid);
-
-    const thumbTileRange = getTileRangeForBounds(visibleBounds);
-    const thumbScale = camera.zoom * fitScale;
-
-    for (const layer of layers) {
-      if (!layer.visible || layer.opacity <= 0) continue;
-      const tileMap = this.layerTiles.get(layer.id);
-      if (!tileMap || tileMap.size === 0) continue;
-      ctx.save();
-      ctx.globalAlpha = layer.opacity;
-      this.drawTileMapSeamless(ctx, tileMap, thumbTileRange, {
-        maxStitchDim: 1536,
-        desiredScreenScale: thumbScale,
+    for (let i = 0; i < slots.length; i++) {
+      const slot = slots[i];
+      const pageCanvas = this.renderPageToCanvas(slot.page, {
+        scale,
+        includeBackground: options.includeBackground,
+        includeGrid: options.includeGrid,
       });
-      ctx.restore();
+      const dx = Math.round(slot.offsetX * scale);
+      ctx.drawImage(pageCanvas, dx, 0);
     }
 
-    ctx.restore();
-    return c.toDataURL('image/jpeg', 0.72);
+    if (slots.length === 2 && options.includeGutter !== false) {
+      const gx = Math.round(PAGE_WIDTH * scale);
+      const half = Math.round(44 * scale);
+      const lg = ctx.createLinearGradient(gx - half, 0, gx, 0);
+      lg.addColorStop(0, 'rgba(24,24,27,0)');
+      lg.addColorStop(1, 'rgba(24,24,27,0.09)');
+      ctx.fillStyle = lg;
+      ctx.fillRect(gx - half, 0, half, outH);
+
+      const rg = ctx.createLinearGradient(gx, 0, gx + half, 0);
+      rg.addColorStop(0, 'rgba(24,24,27,0.07)');
+      rg.addColorStop(1, 'rgba(24,24,27,0)');
+      ctx.fillStyle = rg;
+      ctx.fillRect(gx, 0, half, outH);
+    }
+
+    return c;
+  }
+
+  public generatePageThumbnail(page: PageRecord): string {
+    const c = this.renderPageToCanvas(page, {
+      scale: 240 / PAGE_WIDTH, // 240 x 320 crisp 3:4 thumbnail
+      includeBackground: true,
+      includeGrid: true,
+    });
+    return c.toDataURL('image/jpeg', 0.76);
+  }
+
+  public async exportNotebookPages(params: {
+    notebookId: string;
+    scope: NoteExportScope;
+    format: NoteExportFormat;
+    focusedPage: PageRecord;
+    visibleSlots: PageSlot[];
+    allPages: PageRecord[];
+    includeBackground: boolean;
+    includeGrid: boolean;
+  }): Promise<{
+    files: Array<{blob: Blob; ext: string; suffix: string}>;
+    width: number;
+    height: number;
+    previewUrl: string;
+    pageCount: number;
+  }> {
+    const {
+      notebookId,
+      scope,
+      format,
+      focusedPage,
+      visibleSlots,
+      allPages,
+      includeBackground,
+      includeGrid,
+    } = params;
+
+    const forceBg = includeBackground || format === 'jpeg' || format === 'pdf';
+
+    if (scope === 'page') {
+      await this.ensurePagesLoaded(notebookId, [focusedPage.id]);
+      const canvas = this.renderPageToCanvas(focusedPage, {
+        scale: 1,
+        includeBackground: forceBg,
+        includeGrid,
+      });
+      const previewUrl = canvas.toDataURL('image/jpeg', 0.8);
+
+      if (format === 'pdf') {
+        const jpegBytes = await canvasToJpegBytes(canvas, 0.92);
+        const pdfBlob = buildPdfFromJpegPages([
+          {jpegBytes, widthPx: canvas.width, heightPx: canvas.height},
+        ]);
+        return {
+          files: [{blob: pdfBlob, ext: 'pdf', suffix: ''}],
+          width: canvas.width,
+          height: canvas.height,
+          previewUrl,
+          pageCount: 1,
+        };
+      }
+
+      const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+      const blob = await canvasToBlob(
+        canvas,
+        mime,
+        format === 'jpeg' ? 0.92 : undefined
+      );
+      if (!blob) throw new Error('画像の書き出しに失敗しました');
+      return {
+        files: [{blob, ext: format === 'jpeg' ? 'jpg' : 'png', suffix: ''}],
+        width: canvas.width,
+        height: canvas.height,
+        previewUrl,
+        pageCount: 1,
+      };
+    }
+
+    if (scope === 'spread') {
+      const slots =
+        visibleSlots.length > 0
+          ? visibleSlots
+          : [{page: focusedPage, pageIndex: 0, offsetX: 0, side: 'single' as const}];
+      await this.ensurePagesLoaded(
+        notebookId,
+        slots.map((s) => s.page.id)
+      );
+      const canvas = this.renderSpreadToCanvas(slots, {
+        scale: 1,
+        includeBackground: forceBg,
+        includeGrid,
+        includeGutter: true,
+      });
+      const previewUrl = canvas.toDataURL('image/jpeg', 0.8);
+
+      if (format === 'pdf') {
+        const jpegBytes = await canvasToJpegBytes(canvas, 0.92);
+        const pdfBlob = buildPdfFromJpegPages([
+          {jpegBytes, widthPx: canvas.width, heightPx: canvas.height},
+        ]);
+        return {
+          files: [{blob: pdfBlob, ext: 'pdf', suffix: '-spread'}],
+          width: canvas.width,
+          height: canvas.height,
+          previewUrl,
+          pageCount: slots.length,
+        };
+      }
+
+      const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+      const blob = await canvasToBlob(
+        canvas,
+        mime,
+        format === 'jpeg' ? 0.92 : undefined
+      );
+      if (!blob) throw new Error('見開き画像の書き出しに失敗しました');
+      return {
+        files: [
+          {
+            blob,
+            ext: format === 'jpeg' ? 'jpg' : 'png',
+            suffix: '-spread',
+          },
+        ],
+        width: canvas.width,
+        height: canvas.height,
+        previewUrl,
+        pageCount: slots.length,
+      };
+    }
+
+    // scope === 'all'
+    const pages = allPages.length > 0 ? allPages : [focusedPage];
+    const pdfPages: PdfJpegPage[] = [];
+    const files: Array<{blob: Blob; ext: string; suffix: string}> = [];
+    let previewUrl = '';
+    const exportScale = format === 'pdf' ? 0.75 : 1; // crisp 1152x1536 for multi-page PDF
+
+    for (let i = 0; i < pages.length; i++) {
+      const page = pages[i];
+      await this.ensurePagesLoaded(notebookId, [page.id]);
+      const canvas = this.renderPageToCanvas(page, {
+        scale: exportScale,
+        includeBackground: forceBg,
+        includeGrid,
+      });
+      if (i === 0) {
+        previewUrl = canvas.toDataURL('image/jpeg', 0.78);
+      }
+      if (format === 'pdf') {
+        const jpegBytes = await canvasToJpegBytes(canvas, 0.88);
+        pdfPages.push({
+          jpegBytes,
+          widthPx: canvas.width,
+          heightPx: canvas.height,
+        });
+      } else {
+        const mime = format === 'jpeg' ? 'image/jpeg' : 'image/png';
+        const blob = await canvasToBlob(
+          canvas,
+          mime,
+          format === 'jpeg' ? 0.92 : undefined
+        );
+        if (blob) {
+          files.push({
+            blob,
+            ext: format === 'jpeg' ? 'jpg' : 'png',
+            suffix: `-p${String(i + 1).padStart(2, '0')}`,
+          });
+        }
+      }
+    }
+
+    if (format === 'pdf') {
+      const pdfBlob = buildPdfFromJpegPages(pdfPages);
+      return {
+        files: [{blob: pdfBlob, ext: 'pdf', suffix: '-all'}],
+        width: Math.round(PAGE_WIDTH * exportScale),
+        height: Math.round(PAGE_HEIGHT * exportScale),
+        previewUrl,
+        pageCount: pages.length,
+      };
+    }
+
+    return {
+      files,
+      width: PAGE_WIDTH,
+      height: PAGE_HEIGHT,
+      previewUrl,
+      pageCount: pages.length,
+    };
   }
 
   private schedulePersist(): void {
@@ -3911,19 +4478,19 @@ export class InfiniteCanvasEngine {
   }
 
   public async flushDirtyTiles(): Promise<void> {
-    const targetBoardId = this.boardId;
-    if (!targetBoardId || this.dirtyTileKeys.size === 0) return;
+    const targetNotebookId = this.notebookId;
+    if (!targetNotebookId || this.dirtyTileKeys.size === 0) return;
 
     const pendingKeys = Array.from(this.dirtyTileKeys);
     this.dirtyTileKeys.clear();
 
-    const toSave: TileRecord[] = [];
+    const toSave: PageTileRecord[] = [];
     const toDelete: string[] = [];
+    const affectedPageIds = new Set<string>();
     const now = Date.now();
 
-    // Snapshot tile references synchronously before async blob encoding so
-    // a board switch mid-flush can never mis-key or drop another board's tiles.
     const snapshotJobs: Array<{
+      pageId: string;
       layerId: LayerId;
       tx: number;
       ty: number;
@@ -3932,12 +4499,15 @@ export class InfiniteCanvasEngine {
     }> = [];
 
     for (const composite of pendingKeys) {
-      const [layerIdStr, txStr, tyStr] = composite.split('|');
+      const [pageId, layerIdStr, txStr, tyStr] = composite.split('|');
+      if (!pageId || !layerIdStr) continue;
       const layerId = layerIdStr as LayerId;
       const tx = Number(txStr);
       const ty = Number(tyStr);
-      const dbKey = makeTileDbKey(targetBoardId, layerId, tx, ty);
-      const layerMap = this.layerTiles.get(layerId);
+      affectedPageIds.add(pageId);
+
+      const dbKey = makePageTileDbKey(targetNotebookId, pageId, layerId, tx, ty);
+      const layerMap = this.pageTiles.get(pageId)?.get(layerId);
       const tile = layerMap?.get(tileLocalKey(tx, ty));
 
       if (!tile || isCanvasEmpty(tile)) {
@@ -3946,7 +4516,7 @@ export class InfiniteCanvasEngine {
         continue;
       }
 
-      snapshotJobs.push({layerId, tx, ty, dbKey, tile});
+      snapshotJobs.push({pageId, layerId, tx, ty, dbKey, tile});
     }
 
     for (const job of snapshotJobs) {
@@ -3954,7 +4524,8 @@ export class InfiniteCanvasEngine {
       if (blob) {
         toSave.push({
           key: job.dbKey,
-          boardId: targetBoardId,
+          notebookId: targetNotebookId,
+          pageId: job.pageId,
           layerId: job.layerId,
           tx: job.tx,
           ty: job.ty,
@@ -3965,8 +4536,8 @@ export class InfiniteCanvasEngine {
     }
 
     await saveTilesBatch(toSave, toDelete);
-    if (this.boardId === targetBoardId) {
-      this.onDirtyChange?.();
+    if (this.notebookId === targetNotebookId && affectedPageIds.size > 0) {
+      this.onDirtyChange?.(Array.from(affectedPageIds));
     }
   }
 }

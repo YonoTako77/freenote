@@ -14,7 +14,7 @@ import {
   LayerId,
   isLayerEditable,
 } from '../types/board';
-import {ClipboardSelectionData} from '../engine/InfiniteCanvasEngine';
+import {ClipboardSelectionData} from '../engine/NotebookPageEngine';
 
 interface ClipboardPasteBarProps {
   clipboard: ClipboardSelectionData;
@@ -83,8 +83,8 @@ export const ClipboardPasteBar: React.FC<ClipboardPasteBarProps> = ({
       onPointerDown={(e) => e.stopPropagation()}
       className={`fixed left-1/2 -translate-x-1/2 z-[24] max-w-[calc(100vw-24px)] transition-opacity duration-150 ${
         anchorTop
-          ? 'top-4'
-          : 'bottom-[max(1rem,env(safe-area-inset-bottom))]'
+          ? 'top-[calc(4.5rem+env(safe-area-inset-top))]'
+          : 'bottom-[calc(4.5rem+env(safe-area-inset-bottom))]'
       } ${
         isInteracting
           ? 'opacity-15 pointer-events-none'

@@ -152,3 +152,43 @@ export function radToDeg(rad: number): number {
 export function degToRad(deg: number): number {
   return (deg * Math.PI) / 180;
 }
+
+export interface ViewportInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export function computeFitPageCamera(
+  vw: number,
+  vh: number,
+  contentWidth: number,
+  contentHeight: number,
+  insets: Partial<ViewportInsets> = {}
+): CameraState {
+  const top = insets.top ?? 24;
+  const right = insets.right ?? 24;
+  const bottom = insets.bottom ?? 24;
+  const left = insets.left ?? 24;
+
+  const availW = Math.max(120, vw - left - right);
+  const availH = Math.max(120, vh - top - bottom);
+  const zoom = clamp(
+    Math.min(availW / contentWidth, availH / contentHeight),
+    MIN_ZOOM,
+    MAX_ZOOM
+  );
+
+  // Offset center slightly if asymmetric insets (e.g. dock on left/bottom, nav bar on top/bottom)
+  const shiftScreenX = (left - right) / 2;
+  const shiftScreenY = (top - bottom) / 2;
+
+  return {
+    x: contentWidth / 2 - shiftScreenX / zoom,
+    y: contentHeight / 2 - shiftScreenY / zoom,
+    zoom,
+    rotation: 0,
+  };
+}
+

@@ -58,12 +58,12 @@ export default defineConfig(({command}) => {
         manifest: {
           id: base,
           lang: 'ja',
-          name: 'ShiroBoard — 無限ラクガキ帳',
-          short_name: 'ShiroBoard',
+          name: 'ShiroNote — 手書き無限ノート',
+          short_name: 'ShiroNote',
           description:
-            '無限に続く白いラクガキ帳。固定4レイヤー・多彩な画材・回転拡大・範囲保存・オフライン対応のフリーボードPWAアプリ。',
-          theme_color: '#ffffff',
-          background_color: '#ffffff',
+            '無限にめくれる白い手書きノート。横向き見開き・ページ別罫線とレイヤー・付箋目次・多彩な画材・オフライン対応のノートPWAアプリ。',
+          theme_color: '#f4f4f5',
+          background_color: '#f4f4f5',
           display: 'standalone',
           orientation: 'any',
           start_url: base,

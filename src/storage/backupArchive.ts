@@ -1,51 +1,65 @@
 import {
-  BoardGridSettings,
-  BoardGridType,
-  BoardRecord,
-  CameraState,
-  DEFAULT_CANVAS_BG,
   DockPosition,
   GlobalPressureSettings,
-  LayerConfig,
   LayerId,
-  TileRecord,
+  NotebookRecord,
+  PAGE_TILE_COLS,
+  PAGE_TILE_ROWS,
+  PageRecord,
+  PageTileRecord,
   ToolBrushProfileMap,
-  createDefaultCamera,
-  createDefaultGridSettings,
   isSafeLayerId,
   normalizeHistoryLimit,
-  normalizeLayersList,
+  normalizeNotebookRecord,
+  normalizePageRecord,
   resolveToolBrushProfileMap,
 } from '../types/board';
-import {resolveGlobalPressureSettings} from '../engine/strokeDynamics';
 import {
   ShortcutMap,
   sanitizeShortcutMap,
 } from '../shortcuts/shortcutRegistry';
-import {makeTileDbKey} from './boardDb';
+import {resolveGlobalPressureSettings} from '../engine/strokeDynamics';
+import {
+  listNotebookPages,
+  listNotebooks,
+  loadAllPages,
+  loadAllTiles,
+  loadNotebookTiles,
+  makePageTileDbKey,
+} from './noteDb';
 
-const ARCHIVE_MAGIC = 'SHIROBRD';
-const ARCHIVE_HEADER_BYTES = 16; // 8 magic + 4 version + 4 manifestLength
-const ARCHIVE_FORMAT_VERSION = 1;
-const MAX_MANIFEST_BYTES = 16 * 1024 * 1024; // 16 MiB safety cap
-const MAX_BOARDS_PER_ARCHIVE = 500;
-const MAX_TILES_PER_ARCHIVE = 100_000;
-const MAX_SINGLE_TILE_BYTES = 20 * 1024 * 1024; // 20 MiB safety cap per tile
+// 8-byte ASCII magic header identifying a ShiroNote binary archive
+const ARCHIVE_MAGIC = 'SHIRONOT';
+const ARCHIVE_VERSION = 1;
 
-export type BackupScope = 'full' | 'board';
-export type BackupImportMode = 'merge' | 'replace';
+// Security limits against malformed or zip-bomb-style crafted backup files
+const MAX_MANIFEST_BYTES = 64 * 1024 * 1024; // 64 MB
+const MAX_NOTEBOOKS_IN_ARCHIVE = 500;
+const MAX_PAGES_IN_ARCHIVE = 25_000;
+const MAX_TILES_IN_ARCHIVE = 300_000;
+const MAX_SINGLE_TILE_BYTES = 20 * 1024 * 1024; // 20 MB
 
-export interface BackupAppSettings {
-  shortcuts: ShortcutMap;
-  dockPosition: DockPosition;
-  stylusOnlyMode: boolean;
+const ALLOWED_TILE_MIME_TYPES = new Set([
+  'image/png',
+  'image/webp',
+  'image/jpeg',
+]);
+
+export type BackupScope = 'full' | 'notebook';
+export type RestoreMode = 'merge' | 'replace';
+
+export interface BackupSettingsPayload {
+  dockPosition?: DockPosition;
+  shortcuts?: ShortcutMap;
   globalPressure?: GlobalPressureSettings;
   toolBrushProfiles?: ToolBrushProfileMap;
   historyLimit?: number;
+  stylusOnly?: boolean;
 }
 
-interface ManifestTileEntry {
-  boardIndex: number;
+interface ArchiveTileEntry {
+  notebookIndex: number;
+  pageIndex: number;
   layerId: LayerId;
   tx: number;
   ty: number;
@@ -54,187 +68,151 @@ interface ManifestTileEntry {
   updatedAt: number;
 }
 
-interface BackupManifestV1 {
-  formatVersion: 1;
+interface ArchiveManifest {
+  format: 'shironote-archive';
+  version: number;
   scope: BackupScope;
   exportedAt: number;
-  boards: BoardRecord[];
-  tileEntries: ManifestTileEntry[];
-  settings?: BackupAppSettings;
+  appName: string;
+  notebooks: NotebookRecord[];
+  pages: PageRecord[];
+  tileEntries: ArchiveTileEntry[];
+  settings?: BackupSettingsPayload;
 }
 
-export interface BackupPreview {
+export interface BackupArchiveInspection {
   scope: BackupScope;
   exportedAt: number;
-  boards: BoardRecord[];
-  totalTileCount: number;
-  fileSizeBytes: number;
+  notebookCount: number;
+  pageCount: number;
+  tileCount: number;
+  totalBytes: number;
+  notebookTitles: string[];
   hasSettings: boolean;
-  settings?: BackupAppSettings;
-  /** Internal validated tile index + byte offset for lazy File.slice extraction */
-  _tileEntries: ManifestTileEntry[];
-  _dataOffset: number;
 }
 
-const VALID_DOCK_POSITIONS: ReadonlySet<DockPosition> = new Set([
-  'top',
-  'bottom',
-  'left',
-  'right',
-]);
-
-function isSafeHexColor(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(value.trim())
-  );
+export interface ExportArchiveResult {
+  blob: Blob;
+  filename: string;
+  notebookCount: number;
+  pageCount: number;
+  tileCount: number;
+  totalBytes: number;
 }
 
-function isSafeThumbnailDataUrl(value: unknown): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length <= 1_500_000 &&
-    /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(value)
-  );
+export interface ExtractedArchiveData {
+  notebooks: NotebookRecord[];
+  pages: PageRecord[];
+  tiles: PageTileRecord[];
+  settings?: BackupSettingsPayload;
+  scope: BackupScope;
+  exportedAt: number;
 }
 
-function clampFinite(value: unknown, min: number, max: number, fallback: number): number {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
-  return Math.min(max, Math.max(min, value));
-}
-
-function sanitizeCamera(raw: unknown): CameraState {
-  const def = createDefaultCamera();
-  if (!raw || typeof raw !== 'object') return def;
-  const obj = raw as Record<string, unknown>;
-  return {
-    x: clampFinite(obj.x, -1_000_000, 1_000_000, def.x),
-    y: clampFinite(obj.y, -1_000_000, 1_000_000, def.y),
-    zoom: clampFinite(obj.zoom, 0.1, 12, def.zoom),
-    rotation: clampFinite(obj.rotation, -Math.PI * 4, Math.PI * 4, def.rotation),
-  };
-}
-
-function sanitizeLayers(raw: unknown): LayerConfig[] {
-  return normalizeLayersList(raw);
-}
-
-function sanitizeGridSettings(raw: unknown): BoardGridSettings {
-  const def = createDefaultGridSettings();
-  if (!raw || typeof raw !== 'object') return def;
-  const obj = raw as Record<string, unknown>;
-  const type: BoardGridType =
-    obj.type === 'grid' || obj.type === 'ruled' || obj.type === 'dot'
-      ? obj.type
-      : def.type;
-  return {
-    visible: typeof obj.visible === 'boolean' ? obj.visible : def.visible,
-    type,
-    color: isSafeHexColor(obj.color) ? obj.color.trim() : def.color,
-    opacity: clampFinite(obj.opacity, 0.05, 1, def.opacity),
-    spacing: Math.round(clampFinite(obj.spacing, 16, 160, def.spacing)),
-  };
-}
-
-function sanitizeBoard(raw: unknown, index: number): BoardRecord {
-  if (!raw || typeof raw !== 'object') {
-    throw new Error('バックアップ内のボード情報が破損しています');
+function sanitizeDockPosition(raw: unknown): DockPosition | undefined {
+  if (raw === 'top' || raw === 'bottom' || raw === 'left' || raw === 'right') {
+    return raw;
   }
-  const obj = raw as Record<string, unknown>;
-  const now = Date.now();
-  const id =
-    typeof obj.id === 'string' && obj.id.trim().length > 0
-      ? obj.id.trim().slice(0, 128)
-      : `board-imported-${now}-${index}`;
-  const title =
-    typeof obj.title === 'string' && obj.title.trim().length > 0
-      ? obj.title.trim().slice(0, 40)
-      : `ボード ${index + 1}`;
-  const createdAt = clampFinite(obj.createdAt, 0, now + 86_400_000 * 365, now);
-  const updatedAt = clampFinite(obj.updatedAt, 0, now + 86_400_000 * 365, now);
-
-  const board: BoardRecord = {
-    id,
-    title,
-    createdAt,
-    updatedAt,
-    camera: sanitizeCamera(obj.camera),
-    backgroundColor: isSafeHexColor(obj.backgroundColor)
-      ? obj.backgroundColor.trim()
-      : DEFAULT_CANVAS_BG,
-    grid: sanitizeGridSettings(obj.grid),
-    layers: sanitizeLayers(obj.layers),
-  };
-
-  if (isSafeThumbnailDataUrl(obj.thumbnailDataUrl)) {
-    board.thumbnailDataUrl = obj.thumbnailDataUrl;
-  }
-
-  return board;
+  return undefined;
 }
 
-function sanitizeSettings(raw: unknown): BackupAppSettings | undefined {
+function sanitizeSettingsPayload(
+  raw: unknown
+): BackupSettingsPayload | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const obj = raw as Record<string, unknown>;
-  const dockPos =
-    typeof obj.dockPosition === 'string' &&
-    VALID_DOCK_POSITIONS.has(obj.dockPosition as DockPosition)
-      ? (obj.dockPosition as DockPosition)
-      : 'bottom';
+  const out: BackupSettingsPayload = {};
 
-  const settings: BackupAppSettings = {
-    shortcuts: sanitizeShortcutMap(obj.shortcuts),
-    dockPosition: dockPos,
-    stylusOnlyMode: Boolean(obj.stylusOnlyMode),
-  };
+  const dock = sanitizeDockPosition(obj.dockPosition);
+  if (dock) out.dockPosition = dock;
+
+  if (obj.shortcuts && typeof obj.shortcuts === 'object') {
+    out.shortcuts = sanitizeShortcutMap(obj.shortcuts);
+  }
   if (obj.globalPressure && typeof obj.globalPressure === 'object') {
-    settings.globalPressure = resolveGlobalPressureSettings(
-      obj.globalPressure as Partial<GlobalPressureSettings>
-    );
+    out.globalPressure = resolveGlobalPressureSettings(obj.globalPressure);
   }
   if (obj.toolBrushProfiles && typeof obj.toolBrushProfiles === 'object') {
-    settings.toolBrushProfiles = resolveToolBrushProfileMap(
+    out.toolBrushProfiles = resolveToolBrushProfileMap(
       obj.toolBrushProfiles as Partial<ToolBrushProfileMap>
     );
   }
-  if (typeof obj.historyLimit === 'number' && Number.isFinite(obj.historyLimit)) {
-    settings.historyLimit = normalizeHistoryLimit(obj.historyLimit);
+  if (typeof obj.historyLimit === 'number') {
+    out.historyLimit = normalizeHistoryLimit(obj.historyLimit);
   }
-  return settings;
+  if (typeof obj.stylusOnly === 'boolean') {
+    out.stylusOnly = obj.stylusOnly;
+  }
+
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
-function generateFreshBoardId(index: number): string {
-  const rand =
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID().slice(0, 8)
-      : Math.random().toString(36).slice(2, 10);
-  return `board-${Date.now()}-${index}-${rand}`;
+function buildSafeFilename(scope: BackupScope, notebookTitle?: string): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(
+    now.getDate()
+  )}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+
+  if (scope === 'notebook' && notebookTitle) {
+    const clean = notebookTitle
+      .replace(/[\\/:*?"<>|]/g, '_')
+      .replace(/\s+/g, '_')
+      .slice(0, 32);
+    return `shironote-${clean || 'notebook'}-${stamp}.shironote`;
+  }
+  return `shironote-backup-${stamp}.shironote`;
 }
 
 /**
- * Pack boards, raw PNG tile blobs, and optional app settings into a compact
- * zero-dependency `.shiroboard` v1 binary archive without base64 bloat.
+ * Exports all notebooks (or a single notebook) + all pages + all tiles + app settings
+ * into a single self-contained `.shironote` binary archive.
  */
-export function packBackupArchive(options: {
+export async function exportBackupArchive(options: {
   scope: BackupScope;
-  boards: BoardRecord[];
-  tiles: TileRecord[];
-  settings?: BackupAppSettings;
-}): Blob {
-  const {scope, boards, tiles, settings} = options;
-  const boardIndexById = new Map<string, number>();
-  boards.forEach((b, idx) => boardIndexById.set(b.id, idx));
+  targetNotebookId?: string;
+  includeSettings: boolean;
+  settings?: BackupSettingsPayload;
+}): Promise<ExportArchiveResult> {
+  let notebooks: NotebookRecord[] = [];
+  let pages: PageRecord[] = [];
+  let tiles: PageTileRecord[] = [];
 
-  const tileEntries: ManifestTileEntry[] = [];
+  if (options.scope === 'notebook' && options.targetNotebookId) {
+    const allNotebooks = await listNotebooks();
+    const target = allNotebooks.find((n) => n.id === options.targetNotebookId);
+    if (!target) {
+      throw new Error('書き出し対象のノートが見つかりませんでした。');
+    }
+    notebooks = [target];
+    pages = await listNotebookPages(target.id);
+    tiles = await loadNotebookTiles(target.id);
+  } else {
+    notebooks = await listNotebooks();
+    pages = await loadAllPages();
+    tiles = await loadAllTiles();
+  }
+
+  const notebookIndexById = new Map<string, number>();
+  notebooks.forEach((nb, idx) => notebookIndexById.set(nb.id, idx));
+
+  // Keep only pages belonging to exported notebooks
+  const exportedPages = pages.filter((p) => notebookIndexById.has(p.notebookId));
+  const pageIndexById = new Map<string, number>();
+  exportedPages.forEach((p, idx) => pageIndexById.set(p.id, idx));
+
+  const tileEntries: ArchiveTileEntry[] = [];
   const tileBlobs: Blob[] = [];
 
   for (const tile of tiles) {
-    const boardIndex = boardIndexById.get(tile.boardId);
-    if (boardIndex === undefined) continue;
+    const notebookIndex = notebookIndexById.get(tile.notebookId);
+    const pageIndex = pageIndexById.get(tile.pageId);
+    if (notebookIndex === undefined || pageIndex === undefined) continue;
     if (!tile.blob || tile.blob.size <= 0) continue;
 
     tileEntries.push({
-      boardIndex,
+      notebookIndex,
+      pageIndex,
       layerId: tile.layerId,
       tx: tile.tx,
       ty: tile.ty,
@@ -245,283 +223,309 @@ export function packBackupArchive(options: {
     tileBlobs.push(tile.blob);
   }
 
-  const manifest: BackupManifestV1 = {
-    formatVersion: ARCHIVE_FORMAT_VERSION,
-    scope,
+  const manifest: ArchiveManifest = {
+    format: 'shironote-archive',
+    version: ARCHIVE_VERSION,
+    scope: options.scope,
     exportedAt: Date.now(),
-    boards,
+    appName: 'ShiroNote',
+    notebooks,
+    pages: exportedPages,
     tileEntries,
-    ...(scope === 'full' && settings ? {settings} : {}),
+    settings: options.includeSettings ? options.settings : undefined,
   };
 
   const encoder = new TextEncoder();
+  const magicBytes = encoder.encode(ARCHIVE_MAGIC);
   const manifestBytes = encoder.encode(JSON.stringify(manifest));
 
-  const header = new Uint8Array(ARCHIVE_HEADER_BYTES);
-  for (let i = 0; i < ARCHIVE_MAGIC.length; i++) {
-    header[i] = ARCHIVE_MAGIC.charCodeAt(i);
-  }
-  const view = new DataView(header.buffer);
-  view.setUint32(8, ARCHIVE_FORMAT_VERSION, true);
-  view.setUint32(12, manifestBytes.byteLength, true);
+  const lengthBuf = new ArrayBuffer(4);
+  new DataView(lengthBuf).setUint32(0, manifestBytes.byteLength, false);
 
-  return new Blob([header, manifestBytes, ...tileBlobs], {
-    type: 'application/octet-stream',
-  });
-}
-
-/**
- * Inspect and strictly validate a `.shiroboard` archive before touching IndexedDB.
- * Reads only the header and JSON manifest into memory; tile payloads remain untouched
- * until `prepareImportRecords` lazily slices them.
- */
-export async function inspectBackupArchive(file: File): Promise<BackupPreview> {
-  if (!file || file.size < ARCHIVE_HEADER_BYTES) {
-    throw new Error(
-      'ShiroBoard のバックアップファイルではありません（ファイルサイズが不足しています）'
-    );
-  }
-
-  const headerBuf = await file.slice(0, ARCHIVE_HEADER_BYTES).arrayBuffer();
-  const headerBytes = new Uint8Array(headerBuf);
-  let magic = '';
-  for (let i = 0; i < ARCHIVE_MAGIC.length; i++) {
-    magic += String.fromCharCode(headerBytes[i]);
-  }
-  if (magic !== ARCHIVE_MAGIC) {
-    throw new Error(
-      '非対応のファイル形式です。ShiroBoard で書き出した .shiroboard ファイルを選択してください'
-    );
-  }
-
-  const headerView = new DataView(headerBuf);
-  const version = headerView.getUint32(8, true);
-  if (version !== ARCHIVE_FORMAT_VERSION) {
-    throw new Error(
-      `このバックアップの形式バージョン（v${version}）は現在のアプリでは読み込めません`
-    );
-  }
-
-  const manifestLen = headerView.getUint32(12, true);
-  if (
-    manifestLen <= 0 ||
-    manifestLen > MAX_MANIFEST_BYTES ||
-    ARCHIVE_HEADER_BYTES + manifestLen > file.size
-  ) {
-    throw new Error(
-      'バックアップファイルのヘッダ情報が破損しているか、途中で途切れています'
-    );
-  }
-
-  const manifestBuf = await file
-    .slice(ARCHIVE_HEADER_BYTES, ARCHIVE_HEADER_BYTES + manifestLen)
-    .arrayBuffer();
-  const manifestText = new TextDecoder('utf-8', {fatal: true}).decode(
-    manifestBuf
+  const blob = new Blob(
+    [magicBytes, new Uint8Array(lengthBuf), manifestBytes, ...tileBlobs],
+    {type: 'application/octet-stream'}
   );
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(manifestText);
-  } catch {
-    throw new Error('バックアップ内のメタデータを解析できませんでした');
-  }
-
-  if (!parsed || typeof parsed !== 'object') {
-    throw new Error('バックアップの構造が不正です');
-  }
-
-  const rawManifest = parsed as Record<string, unknown>;
-  if (rawManifest.formatVersion !== ARCHIVE_FORMAT_VERSION) {
-    throw new Error('バックアップの形式バージョンが一致しません');
-  }
-
-  const scope: BackupScope =
-    rawManifest.scope === 'board' ? 'board' : 'full';
-
-  if (
-    !Array.isArray(rawManifest.boards) ||
-    rawManifest.boards.length === 0 ||
-    rawManifest.boards.length > MAX_BOARDS_PER_ARCHIVE
-  ) {
-    throw new Error('読み込めるボードデータが含まれていません');
-  }
-
-  const boards = rawManifest.boards.map((b, idx) => sanitizeBoard(b, idx));
-
-  if (
-    !Array.isArray(rawManifest.tileEntries) ||
-    rawManifest.tileEntries.length > MAX_TILES_PER_ARCHIVE
-  ) {
-    throw new Error('バックアップ内のタイル索引が不正です');
-  }
-
-  const validatedEntries: ManifestTileEntry[] = [];
-  let totalPayloadBytes = 0;
-
-  for (const rawEntry of rawManifest.tileEntries) {
-    if (!rawEntry || typeof rawEntry !== 'object') {
-      throw new Error('タイル索引に破損した項目が含まれています');
-    }
-    const entry = rawEntry as Record<string, unknown>;
-    const boardIndex = entry.boardIndex;
-    const layerId = entry.layerId;
-    const tx = entry.tx;
-    const ty = entry.ty;
-    const byteLength = entry.byteLength;
-
-    if (
-      typeof boardIndex !== 'number' ||
-      !Number.isInteger(boardIndex) ||
-      boardIndex < 0 ||
-      boardIndex >= boards.length
-    ) {
-      throw new Error('タイル索引のボード参照が不正です');
-    }
-    if (
-      !isSafeLayerId(layerId) ||
-      !boards[boardIndex].layers.some((l) => l.id === layerId)
-    ) {
-      throw new Error('タイル索引のレイヤーIDが不正です');
-    }
-    if (
-      typeof tx !== 'number' ||
-      !Number.isInteger(tx) ||
-      typeof ty !== 'number' ||
-      !Number.isInteger(ty)
-    ) {
-      throw new Error('タイル座標が不正です');
-    }
-    if (
-      typeof byteLength !== 'number' ||
-      !Number.isInteger(byteLength) ||
-      byteLength <= 0 ||
-      byteLength > MAX_SINGLE_TILE_BYTES
-    ) {
-      throw new Error('タイルデータサイズが不正です');
-    }
-
-    const mimeType =
-      typeof entry.mimeType === 'string' &&
-      /^image\/(png|webp|jpeg)$/.test(entry.mimeType)
-        ? entry.mimeType
-        : 'image/png';
-
-    totalPayloadBytes += byteLength;
-    validatedEntries.push({
-      boardIndex,
-      layerId: layerId as LayerId,
-      tx,
-      ty,
-      byteLength,
-      mimeType,
-      updatedAt: clampFinite(entry.updatedAt, 0, Date.now() + 86_400_000, Date.now()),
-    });
-  }
-
-  const expectedFileSize = ARCHIVE_HEADER_BYTES + manifestLen + totalPayloadBytes;
-  if (expectedFileSize !== file.size) {
-    throw new Error(
-      'バックアップファイルのサイズが一致しません（転送中に破損した可能性があります）'
-    );
-  }
-
-  const exportedAt = clampFinite(
-    rawManifest.exportedAt,
-    0,
-    Date.now() + 86_400_000 * 365,
-    file.lastModified || Date.now()
-  );
-
-  const settings =
-    scope === 'full' ? sanitizeSettings(rawManifest.settings) : undefined;
 
   return {
-    scope,
-    exportedAt,
-    boards,
-    totalTileCount: validatedEntries.length,
-    fileSizeBytes: file.size,
-    hasSettings: Boolean(settings),
-    settings,
-    _tileEntries: validatedEntries,
-    _dataOffset: ARCHIVE_HEADER_BYTES + manifestLen,
+    blob,
+    filename: buildSafeFilename(options.scope, notebooks[0]?.title),
+    notebookCount: notebooks.length,
+    pageCount: exportedPages.length,
+    tileCount: tileEntries.length,
+    totalBytes: blob.size,
   };
 }
 
-/**
- * Lazily slice tile PNG payloads from the File into IndexedDB-ready BoardRecord[]
- * and TileRecord[] arrays. Remaps IDs on 'merge' so existing boards are never overwritten.
- */
-export function prepareImportRecords(
-  file: File,
-  preview: BackupPreview,
-  mode: BackupImportMode
-): {boards: BoardRecord[]; tiles: TileRecord[]} {
-  const seenIds = new Set<string>();
-  const finalBoards: BoardRecord[] = preview.boards.map((board, index) => {
-    let targetId =
-      mode === 'merge' ? generateFreshBoardId(index) : board.id;
-    if (seenIds.has(targetId)) {
-      targetId = generateFreshBoardId(index);
+async function readAndValidateManifest(file: File): Promise<{
+  manifest: ArchiveManifest;
+  dataOffset: number;
+}> {
+  if (file.size < 12) {
+    throw new Error(
+      'ファイルサイズが小さすぎます。有効な .shironote バックアップファイルを選択してください。'
+    );
+  }
+
+  const headerBuf = await file.slice(0, 12).arrayBuffer();
+  const magicText = new TextDecoder().decode(new Uint8Array(headerBuf, 0, 8));
+  if (magicText !== ARCHIVE_MAGIC) {
+    throw new Error(
+      'ShiroNote のバックアップ形式ではありません（拡張子 .shironote のファイルを選択してください）。'
+    );
+  }
+
+  const manifestLen = new DataView(headerBuf).getUint32(8, false);
+  if (
+    manifestLen <= 0 ||
+    manifestLen > MAX_MANIFEST_BYTES ||
+    12 + manifestLen > file.size
+  ) {
+    throw new Error('バックアップファイルのヘッダが破損しています。');
+  }
+
+  const manifestBuf = await file.slice(12, 12 + manifestLen).arrayBuffer();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(manifestBuf));
+  } catch {
+    throw new Error('バックアップファイル内のJSONデータが破損しています。');
+  }
+
+  if (!parsed || typeof parsed !== 'object') {
+    throw new Error('バックアップファイルの構造が不正です。');
+  }
+
+  const m = parsed as Partial<ArchiveManifest>;
+  if (m.format !== 'shironote-archive') {
+    throw new Error('未対応のバックアップフォーマットです。');
+  }
+  if (typeof m.version !== 'number' || m.version > ARCHIVE_VERSION) {
+    throw new Error(
+      'より新しいバージョンの ShiroNote で作成されたバックアップです。アプリを更新してから読み込んでください。'
+    );
+  }
+  if (!Array.isArray(m.notebooks) || m.notebooks.length === 0) {
+    throw new Error('バックアップ内にノートデータが含まれていません。');
+  }
+  if (m.notebooks.length > MAX_NOTEBOOKS_IN_ARCHIVE) {
+    throw new Error('ノート数が上限を超えているため読み込めません。');
+  }
+  if (!Array.isArray(m.pages) || m.pages.length > MAX_PAGES_IN_ARCHIVE) {
+    throw new Error('ページデータが不正、または上限を超えています。');
+  }
+  if (
+    !Array.isArray(m.tileEntries) ||
+    m.tileEntries.length > MAX_TILES_IN_ARCHIVE
+  ) {
+    throw new Error('タイルデータが不正、または上限を超えています。');
+  }
+
+  // Validate tile offsets sum cleanly within file size
+  let expectedCursor = 12 + manifestLen;
+  for (let i = 0; i < m.tileEntries.length; i++) {
+    const entry = m.tileEntries[i];
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      !Number.isInteger(entry.notebookIndex) ||
+      entry.notebookIndex < 0 ||
+      entry.notebookIndex >= m.notebooks.length ||
+      !Number.isInteger(entry.pageIndex) ||
+      entry.pageIndex < 0 ||
+      entry.pageIndex >= m.pages.length ||
+      !isSafeLayerId(entry.layerId) ||
+      !Number.isInteger(entry.tx) ||
+      !Number.isInteger(entry.ty) ||
+      entry.tx < 0 ||
+      entry.tx >= PAGE_TILE_COLS ||
+      entry.ty < 0 ||
+      entry.ty >= PAGE_TILE_ROWS ||
+      !Number.isInteger(entry.byteLength) ||
+      entry.byteLength <= 0 ||
+      entry.byteLength > MAX_SINGLE_TILE_BYTES
+    ) {
+      throw new Error(
+        `バックアップ内の描画データ（#${i + 1}）が破損または不正です。`
+      );
     }
-    seenIds.add(targetId);
+    expectedCursor += entry.byteLength;
+    if (expectedCursor > file.size) {
+      throw new Error(
+        'バックアップファイルが途中で切れています。再度書き出してお試しください。'
+      );
+    }
+  }
 
-    return {
-      ...board,
-      id: targetId,
-      camera: {...board.camera},
-      layers: board.layers.map((l) => ({...l})) as BoardRecord['layers'],
-    };
-  });
+  return {
+    manifest: m as ArchiveManifest,
+    dataOffset: 12 + manifestLen,
+  };
+}
 
-  const finalTiles: TileRecord[] = [];
-  let cursor = preview._dataOffset;
+export async function inspectBackupArchive(
+  file: File
+): Promise<BackupArchiveInspection> {
+  const {manifest} = await readAndValidateManifest(file);
+  const sanitizedSettings = sanitizeSettingsPayload(manifest.settings);
 
-  for (const entry of preview._tileEntries) {
-    const board = finalBoards[entry.boardIndex];
-    const sliceEnd = cursor + entry.byteLength;
-    const blob = file.slice(cursor, sliceEnd, entry.mimeType);
-    cursor = sliceEnd;
+  return {
+    scope: manifest.scope === 'notebook' ? 'notebook' : 'full',
+    exportedAt:
+      typeof manifest.exportedAt === 'number' &&
+      Number.isFinite(manifest.exportedAt)
+        ? manifest.exportedAt
+        : file.lastModified,
+    notebookCount: manifest.notebooks.length,
+    pageCount: manifest.pages.length,
+    tileCount: manifest.tileEntries.length,
+    totalBytes: file.size,
+    notebookTitles: manifest.notebooks.map((nb, i) =>
+      typeof nb?.title === 'string' && nb.title.trim().length > 0
+        ? nb.title.trim()
+        : `無題ノート ${i + 1}`
+    ),
+    hasSettings: Boolean(sanitizedSettings),
+  };
+}
 
-    finalTiles.push({
-      key: makeTileDbKey(board.id, entry.layerId, entry.tx, entry.ty),
-      boardId: board.id,
-      layerId: entry.layerId,
-      tx: entry.tx,
-      ty: entry.ty,
-      blob,
-      updatedAt: entry.updatedAt,
+export async function extractBackupArchiveData(
+  file: File,
+  mode: RestoreMode,
+  existingNotebookIds: ReadonlySet<string>,
+  existingPageIds: ReadonlySet<string>
+): Promise<ExtractedArchiveData> {
+  const {manifest, dataOffset} = await readAndValidateManifest(file);
+  const now = Date.now();
+
+  const usedNotebookIds = new Set<string>(
+    mode === 'merge' ? existingNotebookIds : []
+  );
+  const usedPageIds = new Set<string>(mode === 'merge' ? existingPageIds : []);
+
+  // 1) Remap notebook IDs
+  const oldNbIdByIndex: string[] = [];
+  const newNbIdByIndex: string[] = [];
+  const oldToNewNbId = new Map<string, string>();
+  const rawNormalizedNotebooks: NotebookRecord[] = [];
+
+  for (let i = 0; i < manifest.notebooks.length; i++) {
+    const nb = normalizeNotebookRecord(manifest.notebooks[i]);
+    const origId = nb.id;
+    let nextId = origId;
+    if (usedNotebookIds.has(nextId)) {
+      nextId = `nb-${now}-${i.toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+    }
+    usedNotebookIds.add(nextId);
+    oldNbIdByIndex.push(origId);
+    newNbIdByIndex.push(nextId);
+    oldToNewNbId.set(origId, nextId);
+    rawNormalizedNotebooks.push({...nb, id: nextId});
+  }
+
+  // 2) Remap page IDs
+  const newPageIdByIndex: string[] = [];
+  const oldToNewPageId = new Map<string, string>();
+  const extractedPages: PageRecord[] = [];
+
+  for (let i = 0; i < manifest.pages.length; i++) {
+    const rawPage = manifest.pages[i];
+    const mappedNotebookId =
+      oldToNewNbId.get(rawPage?.notebookId ?? '') ?? newNbIdByIndex[0];
+    const page = normalizePageRecord(rawPage, mappedNotebookId);
+    const origPageId = page.id;
+    let nextPageId = origPageId;
+    if (usedPageIds.has(nextPageId)) {
+      nextPageId = `page-${now}-${i.toString(36)}-${Math.random()
+        .toString(36)
+        .slice(2, 6)}`;
+    }
+    usedPageIds.add(nextPageId);
+    newPageIdByIndex.push(nextPageId);
+    oldToNewPageId.set(origPageId, nextPageId);
+    extractedPages.push({
+      ...page,
+      id: nextPageId,
+      notebookId: mappedNotebookId,
     });
   }
 
-  return {boards: finalBoards, tiles: finalTiles};
-}
+  // 3) Finalize notebooks with remapped pageIds and lastOpenedPageId
+  const extractedNotebooks: NotebookRecord[] = rawNormalizedNotebooks.map(
+    (nb) => {
+      const pagesForNb = extractedPages.filter((p) => p.notebookId === nb.id);
+      const validIds = new Set(pagesForNb.map((p) => p.id));
+      const remappedOrder = nb.pageIds
+        .map((oldId) => oldToNewPageId.get(oldId))
+        .filter((id): id is string => Boolean(id && validIds.has(id)));
 
-export function buildBackupFilename(
-  scope: BackupScope,
-  boardTitle?: string
-): string {
-  const d = new Date();
-  const yyyy = d.getFullYear();
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
+      // Include any pages belonging to this notebook not explicitly listed in pageIds
+      for (const p of pagesForNb) {
+        if (!remappedOrder.includes(p.id)) {
+          remappedOrder.push(p.id);
+        }
+      }
 
-  if (scope === 'board') {
-    const safeTitle =
-      (boardTitle ?? 'board')
-        .replace(/[\\/:*?"<>|]/g, '_')
-        .trim()
-        .slice(0, 32) || 'board';
-    return `${safeTitle}-${yyyy}${mm}${dd}.shiroboard`;
+      const mappedLast = oldToNewPageId.get(nb.lastOpenedPageId);
+      const lastOpenedPageId =
+        mappedLast && remappedOrder.includes(mappedLast)
+          ? mappedLast
+          : remappedOrder[0] ?? '';
+
+      return {
+        ...nb,
+        pageIds: remappedOrder,
+        lastOpenedPageId,
+      };
+    }
+  );
+
+  // 4) Extract tile blobs lazily via File.slice
+  const extractedTiles: PageTileRecord[] = [];
+  let cursor = dataOffset;
+
+  for (const entry of manifest.tileEntries) {
+    const notebookId = newNbIdByIndex[entry.notebookIndex];
+    const pageId = newPageIdByIndex[entry.pageIndex];
+    const safeMime = ALLOWED_TILE_MIME_TYPES.has(entry.mimeType)
+      ? entry.mimeType
+      : 'image/png';
+    const tileBlob = file.slice(cursor, cursor + entry.byteLength, safeMime);
+    cursor += entry.byteLength;
+
+    extractedTiles.push({
+      key: makePageTileDbKey(
+        notebookId,
+        pageId,
+        entry.layerId,
+        entry.tx,
+        entry.ty
+      ),
+      notebookId,
+      pageId,
+      layerId: entry.layerId,
+      tx: entry.tx,
+      ty: entry.ty,
+      blob: tileBlob,
+      updatedAt:
+        typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
+          ? entry.updatedAt
+          : now,
+    });
   }
-  return `shiroboard-backup-${yyyy}${mm}${dd}-${hh}${min}.shiroboard`;
-}
 
-export function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return {
+    notebooks: extractedNotebooks,
+    pages: extractedPages,
+    tiles: extractedTiles,
+    settings: sanitizeSettingsPayload(manifest.settings),
+    scope: manifest.scope === 'notebook' ? 'notebook' : 'full',
+    exportedAt:
+      typeof manifest.exportedAt === 'number' &&
+      Number.isFinite(manifest.exportedAt)
+        ? manifest.exportedAt
+        : file.lastModified,
+  };
 }
